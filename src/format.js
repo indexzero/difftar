@@ -39,6 +39,15 @@ import { computeFileDiff, decodeBytes, hasChanges } from './diff.js';
  */
 
 /**
+ * A single file's diff result yielded by the streaming generator.
+ * @typedef {Object} FileDiffChunk
+ * @property {string} path - File path relative to package root
+ * @property {'added'|'deleted'|'modified'} status - Change type
+ * @property {boolean} isBinary - Whether the file is binary
+ * @property {string|null} output - Formatted diff text (null in nameOnly mode)
+ */
+
+/**
  * Format a binary file diff header.
  *
  * Binary files show only the header without content diff.
@@ -162,10 +171,109 @@ export function formatNameOnly(paths) {
 }
 
 /**
+ * Stream a diff between two file trees, yielding one chunk per changed file.
+ *
+ * This is the core streaming primitive. It is a synchronous generator because
+ * all inputs (the two Maps) are already in memory and every operation
+ * (diff computation, formatting) is synchronous. The async boundary belongs
+ * one layer up in `diffStream()`.
+ *
+ * @param {Map<string, Uint8Array>} leftTree - Old file tree
+ * @param {Map<string, Uint8Array>} rightTree - New file tree
+ * @param {FormatOptions} [options] - Format options
+ * @returns {Generator<FileDiffChunk, void, undefined>}
+ *
+ * @example
+ * ```js
+ * for (const chunk of formatDiffStream(leftFiles, rightFiles)) {
+ *   process.stdout.write(chunk.output);
+ * }
+ * ```
+ */
+export function* formatDiffStream(leftTree, rightTree, options = {}) {
+  const { nameOnly = false, text = false } = options;
+
+  // Collect all unique paths
+  const allPaths = new Set([...leftTree.keys(), ...rightTree.keys()]);
+
+  // Sort paths for consistent output
+  const sortedPaths = [...allPaths].sort();
+
+  for (const path of sortedPaths) {
+    const left = leftTree.get(path);
+    const right = rightTree.get(path);
+
+    // Determine change status
+    /** @type {'modified' | 'added' | 'deleted'} */
+    let status;
+
+    if (left && right) {
+      status = 'modified';
+    } else if (right) {
+      status = 'added';
+    } else if (left) {
+      status = 'deleted';
+    } else {
+      continue; // Should never happen
+    }
+
+    // Check if binary
+    const isBinary = !shouldPrintPatch(path, { text });
+
+    // For modified files, check if they're actually different
+    if (status === 'modified' && left && right) {
+      if (left.length === right.length) {
+        let identical = true;
+        for (let i = 0; i < left.length; i++) {
+          if (left[i] !== right[i]) {
+            identical = false;
+            break;
+          }
+        }
+        if (identical) {
+          continue; // Skip unchanged files
+        }
+      }
+    }
+
+    // Name-only mode: yield path with null output
+    if (nameOnly) {
+      yield { path, status, isBinary, output: null };
+      continue;
+    }
+
+    // Binary files: header only
+    if (isBinary) {
+      yield { path, status, isBinary, output: formatBinaryHeader(path, status, options) };
+      continue;
+    }
+
+    // Text files: compute and format diff
+    const fileDiff = computeFileDiff(path, left, right, options);
+
+    if (fileDiff.patch && hasChanges(fileDiff.patch)) {
+      yield { path, status, isBinary, output: formatTextDiff(path, fileDiff.patch, status, options) };
+    } else if (status === 'added' || status === 'deleted') {
+      // For empty added/deleted files, still show header
+      const emptyPatch = computeFileDiff(
+        path,
+        status === 'deleted' ? left : undefined,
+        status === 'added' ? right : undefined,
+        options
+      );
+      if (emptyPatch.patch) {
+        yield { path, status, isBinary, output: formatTextDiff(path, emptyPatch.patch, status, options) };
+      }
+    }
+  }
+}
+
+/**
  * Format a complete diff between two file trees.
  *
  * This is the main formatting function that processes all files
- * and produces the complete unified diff output.
+ * and produces the complete unified diff output. Internally consumes
+ * `formatDiffStream()` and accumulates results.
  *
  * @param {Map<string, Uint8Array>} leftTree - Old file tree
  * @param {Map<string, Uint8Array>} rightTree - New file tree
@@ -186,106 +294,21 @@ export function formatNameOnly(paths) {
  * ```
  */
 export function formatDiff(leftTree, rightTree, options = {}) {
-  const { nameOnly = false, text = false } = options;
-
-  // Collect all unique paths
-  const allPaths = new Set([...leftTree.keys(), ...rightTree.keys()]);
-
-  // Sort paths for consistent output
-  const sortedPaths = [...allPaths].sort();
-
-  /** @type {string[]} */
+  const { nameOnly = false } = options;
   const outputParts = [];
-
-  /** @type {string[]} */
   const changedPaths = [];
-
   let filesAdded = 0;
   let filesDeleted = 0;
 
-  for (const path of sortedPaths) {
-    const left = leftTree.get(path);
-    const right = rightTree.get(path);
-
-    // Determine change status
-    /** @type {'modified' | 'added' | 'deleted' | 'unchanged'} */
-    let status;
-
-    if (left && right) {
-      status = 'modified';
-    } else if (right) {
-      status = 'added';
-      filesAdded++;
-    } else if (left) {
-      status = 'deleted';
-      filesDeleted++;
-    } else {
-      continue; // Should never happen
-    }
-
-    // Check if binary
-    const isBinary = !shouldPrintPatch(path, { text });
-
-    // For modified files, check if they're actually different
-    if (status === 'modified' && left && right) {
-      // Quick check: same length and content?
-      if (left.length === right.length) {
-        let identical = true;
-        for (let i = 0; i < left.length; i++) {
-          if (left[i] !== right[i]) {
-            identical = false;
-            break;
-          }
-        }
-        if (identical) {
-          continue; // Skip unchanged files
-        }
-      }
-    }
-
-    // Track changed path
-    changedPaths.push(path);
-
-    // Name-only mode: just collect paths
-    if (nameOnly) {
-      continue;
-    }
-
-    // Binary files: header only
-    if (isBinary) {
-      outputParts.push(formatBinaryHeader(path, status, options));
-      continue;
-    }
-
-    // Text files: compute and format diff
-    const fileDiff = computeFileDiff(path, left, right, options);
-
-    if (fileDiff.patch && hasChanges(fileDiff.patch)) {
-      outputParts.push(formatTextDiff(path, fileDiff.patch, status, options));
-    } else if (status === 'added' || status === 'deleted') {
-      // For empty added/deleted files, still show header
-      const emptyPatch = computeFileDiff(
-        path,
-        status === 'deleted' ? left : undefined,
-        status === 'added' ? right : undefined,
-        options
-      );
-      if (emptyPatch.patch) {
-        outputParts.push(formatTextDiff(path, emptyPatch.patch, status, options));
-      }
-    }
-  }
-
-  // Build final output
-  let output;
-  if (nameOnly) {
-    output = formatNameOnly(changedPaths);
-  } else {
-    output = outputParts.join('\n');
+  for (const chunk of formatDiffStream(leftTree, rightTree, options)) {
+    changedPaths.push(chunk.path);
+    if (chunk.status === 'added') filesAdded++;
+    if (chunk.status === 'deleted') filesDeleted++;
+    if (chunk.output) outputParts.push(chunk.output);
   }
 
   return {
-    output,
+    output: nameOnly ? formatNameOnly(changedPaths) : outputParts.join('\n'),
     filesChanged: changedPaths.length,
     filesAdded,
     filesDeleted
