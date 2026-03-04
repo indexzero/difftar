@@ -242,6 +242,47 @@ console.log(`${result.filesDeleted} files deleted`);
 console.log(result.output); // The diff string
 ```
 
+### `diffStream(left, right, options?)`
+
+Stream a diff file-by-file using an async generator. Each yielded chunk is a `FileDiffChunk`:
+
+```typescript
+type FileDiffChunk = {
+  path: string;                              // File path relative to package root
+  status: 'added' | 'deleted' | 'modified';
+  isBinary: boolean;
+  output: string | null;                     // Formatted diff text (null in nameOnly mode)
+};
+```
+
+```javascript
+import { diffStream } from 'difftar';
+
+for await (const chunk of diffStream(left, right)) {
+  console.log(`${chunk.status}: ${chunk.path}`);
+  if (chunk.output) process.stdout.write(chunk.output);
+}
+```
+
+Both tarballs are still fully extracted before diffing begins (tar is sequential), but output is yielded file-by-file instead of accumulated in memory. This reduces peak output overhead from `~2 × sum(all patches)` to the size of the largest single-file patch.
+
+### `diffToStream(left, right, options?)`
+
+Wraps `diffStream()` in a web-standard `ReadableStream<Uint8Array>` for the `return new Response(stream)` pattern on edge runtimes:
+
+```javascript
+import { diffToStream } from 'difftar';
+
+export default {
+  async fetch(request) {
+    const { left, right, options } = await request.json();
+    return new Response(diffToStream(left, right, options), {
+      headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+    });
+  }
+};
+```
+
 ### `extractPackage(config)`
 
 Extract a tarball without computing a diff. Useful for inspection:
