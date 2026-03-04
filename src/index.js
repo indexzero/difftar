@@ -29,7 +29,7 @@
 import { fetchTarball, MAX_TARBALL_SIZE } from './fetch.js';
 import { decompress } from './decompress.js';
 import { extractTarball } from './tar.js';
-import { formatDiff } from './format.js';
+import { formatDiff, formatDiffStream } from './format.js';
 import { DiffError, isDiffError, assertDiff, sanitizeCredentials } from './errors.js';
 import { isBinaryPath, shouldPrintPatch, getBinaryExtensions } from './binary.js';
 import { computeDiff, computeTreeDiff, computeFileDiff, decodeBytes } from './diff.js';
@@ -37,6 +37,11 @@ import { computeDiff, computeTreeDiff, computeFileDiff, decodeBytes } from './di
 /**
  * Source configuration for fetching a tarball.
  * @typedef {import('./fetch.js').SourceConfig} SourceConfig
+ */
+
+/**
+ * A single file's diff result yielded by the streaming generator.
+ * @typedef {import('./format.js').FileDiffChunk} FileDiffChunk
  */
 
 /**
@@ -201,6 +206,102 @@ export async function diffWithStats(left, right, options = {}) {
 }
 
 /**
+ * Stream a diff between two npm package tarballs, yielding one chunk per file.
+ *
+ * Both tarballs are fully fetched and extracted before diffing begins (tar is
+ * sequential). The streaming benefit is in the diff+format phase: output is
+ * yielded file-by-file instead of accumulated in memory.
+ *
+ * @param {SourceConfig} left - Left (old) package source configuration
+ * @param {SourceConfig} right - Right (new) package source configuration
+ * @param {DiffOptions} [options] - Diff options
+ * @returns {AsyncGenerator<FileDiffChunk, void, undefined>}
+ * @throws {DiffError} On any operation failure
+ *
+ * @example
+ * ```js
+ * import { diffStream } from 'difftar';
+ *
+ * for await (const chunk of diffStream(left, right)) {
+ *   console.log(`${chunk.status}: ${chunk.path}`);
+ *   if (chunk.output) process.stdout.write(chunk.output);
+ * }
+ * ```
+ */
+export async function* diffStream(left, right, options = {}) {
+  assertDiff(
+    left && typeof left === 'object',
+    'FETCH',
+    'Left source configuration is required'
+  );
+
+  assertDiff(
+    right && typeof right === 'object',
+    'FETCH',
+    'Right source configuration is required'
+  );
+
+  // Fetch and extract both tarballs in parallel
+  const [leftFiles, rightFiles] = await Promise.all([
+    acquireFiles(left),
+    acquireFiles(right)
+  ]);
+
+  // Delegate to the sync generator — each yield becomes an async iteration result,
+  // giving the event loop a scheduling opportunity between file diffs.
+  yield* formatDiffStream(leftFiles, rightFiles, options);
+}
+
+/**
+ * Stream a diff as a web-standard ReadableStream of UTF-8 bytes.
+ *
+ * Wraps `diffStream()` for the `return new Response(stream)` pattern on
+ * Cloudflare Workers, Deno Deploy, and other edge runtimes.
+ *
+ * @param {SourceConfig} left - Left (old) package source configuration
+ * @param {SourceConfig} right - Right (new) package source configuration
+ * @param {DiffOptions} [options] - Diff options
+ * @returns {ReadableStream<Uint8Array>}
+ *
+ * @example
+ * ```js
+ * import { diffToStream } from 'difftar';
+ *
+ * export default {
+ *   async fetch(request) {
+ *     const { left, right } = await request.json();
+ *     return new Response(diffToStream(left, right), {
+ *       headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+ *     });
+ *   }
+ * };
+ * ```
+ */
+export function diffToStream(left, right, options = {}) {
+  const encoder = new TextEncoder();
+  const gen = diffStream(left, right, options);
+  let isFirst = true;
+
+  return new ReadableStream({
+    async pull(controller) {
+      const { value, done } = await gen.next();
+      if (done) {
+        controller.close();
+        return;
+      }
+      if (value.output) {
+        const text = isFirst ? value.output : '\n' + value.output;
+        controller.enqueue(encoder.encode(text));
+        isFirst = false;
+      }
+    },
+    cancel() {
+      gen.return(undefined);
+    }
+  });
+}
+
+/**
  * Extract file tree from a tarball source.
  *
  * Useful for inspecting package contents without computing a diff.
@@ -224,6 +325,9 @@ export async function diffWithStats(left, right, options = {}) {
 export async function extractPackage(config) {
   return acquireFiles(config);
 }
+
+// Re-export format streaming primitive
+export { formatDiffStream };
 
 // Re-export error handling utilities
 export {

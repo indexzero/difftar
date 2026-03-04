@@ -31,7 +31,7 @@
  *   difftar --diff lodash@4.17.20 --diff lodash@4.17.21 --diff-name-only
  */
 
-import { diff } from '../src/index.js';
+import { diffStream } from '../src/index.js';
 
 /**
  * Parse command line arguments
@@ -259,8 +259,17 @@ async function main() {
   }
 
   try {
-    const output = await diff(leftConfig, rightConfig, parsed.options);
-    process.stdout.write(output);
+    let isFirst = true;
+    for await (const chunk of diffStream(leftConfig, rightConfig, parsed.options)) {
+      if (chunk.output) {
+        if (!isFirst) process.stdout.write('\n');
+        process.stdout.write(chunk.output);
+        isFirst = false;
+      } else {
+        // nameOnly mode
+        process.stdout.write(chunk.path + '\n');
+      }
+    }
   } catch (error) {
     console.error(`Error: ${error.message}`);
     if (error.phase) {
