@@ -15,7 +15,7 @@
 
 import { diffChars } from 'diff';
 import { shouldPrintPatch } from './binary.js';
-import { computeCharChanges, computeFileDiff, decodeBytes, hasChanges, normalizeLineEndings } from './diff.js';
+import { computeCharChanges, computeLineChanges, computeFileDiff, decodeBytes, hasChanges, normalizeLineEndings } from './diff.js';
 
 /**
  * Formatting options for diff output.
@@ -163,12 +163,13 @@ export function formatNameOnly(paths) {
 }
 
 /**
- * Structured per-file diff with character-level changes.
+ * Structured per-file diff with change pairs.
  * @typedef {Object} StructuredFileDiff
  * @property {string} path
  * @property {'modified'|'added'|'deleted'|'unchanged'} status
  * @property {boolean} isBinary
  * @property {Array<{removed: string, added: string}>} changes
+ * @property {'line'|'char'} [diffLevel]
  */
 
 /**
@@ -302,7 +303,9 @@ export function formatDiff(leftTree, rightTree, options = {}) {
     nameOnly = false,
     text = false,
     structured = false,
-    wordDiff = false
+    diffMode = 'lines',
+    minifiedMaxLines = 5,
+    minifiedMinSize = 5000
   } = options;
 
   // Collect all unique paths
@@ -370,24 +373,42 @@ export function formatDiff(leftTree, rightTree, options = {}) {
     // Track changed path
     changedPaths.push(path);
 
+    // Decode content once (needed by structured, word-diff, and auto-mode)
+    const oldContent = !isBinary && left ? decodeBytes(left) : '';
+    const newContent = !isBinary && right ? decodeBytes(right) : '';
+
+    // Minified heuristic (shared by structured + auto diff mode)
+    const oldLines = oldContent ? oldContent.split('\n').length : 0;
+    const newLines = newContent ? newContent.split('\n').length : 0;
+    const isMinified = !isBinary && status === 'modified' &&
+      ((oldLines <= minifiedMaxLines && oldContent.length > minifiedMinSize) ||
+       (newLines <= minifiedMaxLines && newContent.length > minifiedMinSize));
+
     // Build structured entry if requested
     if (structured) {
       if (isBinary) {
         files.push({ path, status, isBinary: true, changes: [] });
       } else {
-        const oldContent = left ? decodeBytes(left) : '';
-        const newContent = right ? decodeBytes(right) : '';
-
         /** @type {Array<{removed: string, added: string}>} */
         let changes;
+        /** @type {'line'|'char'} */
+        let diffLevel;
         if (status === 'added') {
           changes = [{ removed: '', added: newContent }];
+          diffLevel = 'char';
         } else if (status === 'deleted') {
           changes = [{ removed: oldContent, added: '' }];
+          diffLevel = 'char';
         } else {
-          changes = computeCharChanges(oldContent, newContent);
+          if (isMinified) {
+            changes = computeCharChanges(oldContent, newContent);
+            diffLevel = 'char';
+          } else {
+            changes = computeLineChanges(oldContent, newContent);
+            diffLevel = 'line';
+          }
         }
-        files.push({ path, status, isBinary: false, changes });
+        files.push({ path, status, isBinary: false, changes, diffLevel });
       }
     }
 
@@ -402,32 +423,28 @@ export function formatDiff(leftTree, rightTree, options = {}) {
       continue;
     }
 
-    // Word-diff text mode
-    if (wordDiff) {
-      const oldContent = left ? decodeBytes(left) : '';
-      const newContent = right ? decodeBytes(right) : '';
-      const wordDiffOutput = formatWordDiffText(path, oldContent, newContent, options);
-      if (wordDiffOutput) {
-        outputParts.push(wordDiffOutput);
-      }
-      continue;
-    }
+    const useWordDiff = diffMode === 'words' || (diffMode === 'auto' && isMinified);
 
-    // Text files: compute and format unified diff
-    const fileDiff = computeFileDiff(path, left, right, options);
+    if (useWordDiff) {
+      const out = formatWordDiffText(path, oldContent, newContent, options);
+      if (out) outputParts.push(out);
+    } else {
+      // Standard unified diff
+      const fileDiff = computeFileDiff(path, left, right, options);
 
-    if (fileDiff.patch && hasChanges(fileDiff.patch)) {
-      outputParts.push(formatTextDiff(path, fileDiff.patch, status, options));
-    } else if (status === 'added' || status === 'deleted') {
-      // For empty added/deleted files, still show header
-      const emptyPatch = computeFileDiff(
-        path,
-        status === 'deleted' ? left : undefined,
-        status === 'added' ? right : undefined,
-        options
-      );
-      if (emptyPatch.patch) {
-        outputParts.push(formatTextDiff(path, emptyPatch.patch, status, options));
+      if (fileDiff.patch && hasChanges(fileDiff.patch)) {
+        outputParts.push(formatTextDiff(path, fileDiff.patch, status, options));
+      } else if (status === 'added' || status === 'deleted') {
+        // For empty added/deleted files, still show header
+        const emptyPatch = computeFileDiff(
+          path,
+          status === 'deleted' ? left : undefined,
+          status === 'added' ? right : undefined,
+          options
+        );
+        if (emptyPatch.patch) {
+          outputParts.push(formatTextDiff(path, emptyPatch.patch, status, options));
+        }
       }
     }
   }

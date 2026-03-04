@@ -223,7 +223,7 @@ describe('format module', () => {
       assert.strictEqual(result.filesChanged, 3);
     });
 
-    it('should include correct file entries with status and changes', () => {
+    it('should include correct file entries with line-level changes for normal files', () => {
       const left = new Map([
         ['file.js', new TextEncoder().encode('const x = 1;')]
       ]);
@@ -238,6 +238,28 @@ describe('format module', () => {
       assert.strictEqual(file.path, 'file.js');
       assert.strictEqual(file.status, 'modified');
       assert.strictEqual(file.isBinary, false);
+      assert.strictEqual(file.diffLevel, 'line');
+      assert.ok(file.changes.length > 0);
+      // Line-level diff returns full lines
+      assert.ok(file.changes[0].removed.includes('const x = 1;'));
+      assert.ok(file.changes[0].added.includes('const x = 2;'));
+    });
+
+    it('should use char-level changes for minified files', () => {
+      // Create content that triggers the minified heuristic:
+      // few lines (<=5) and large size (>5000 bytes)
+      const prefix = 'var a=' + 'x'.repeat(5000) + ';';
+      const left = new Map([
+        ['bundle.js', new TextEncoder().encode(prefix + 'var b=1;')]
+      ]);
+      const right = new Map([
+        ['bundle.js', new TextEncoder().encode(prefix + 'var b=2;')]
+      ]);
+
+      const result = formatDiff(left, right, { structured: true });
+
+      const file = result.files[0];
+      assert.strictEqual(file.diffLevel, 'char');
       assert.ok(file.changes.length > 0);
       assert.strictEqual(file.changes[0].removed, '1');
       assert.strictEqual(file.changes[0].added, '2');
@@ -319,7 +341,7 @@ describe('format module', () => {
     });
   });
 
-  describe('formatDiff with wordDiff option', () => {
+  describe('formatDiff with diffMode option', () => {
     it('should produce word-diff output with inline markers', () => {
       const left = new Map([
         ['file.js', new TextEncoder().encode('const x = 1;')]
@@ -328,7 +350,7 @@ describe('format module', () => {
         ['file.js', new TextEncoder().encode('const x = 2;')]
       ]);
 
-      const result = formatDiff(left, right, { wordDiff: true });
+      const result = formatDiff(left, right, { diffMode: 'words' });
 
       assert.ok(result.output.includes('[-1-]'));
       assert.ok(result.output.includes('{+2+}'));
@@ -342,7 +364,7 @@ describe('format module', () => {
         ['new.js', new TextEncoder().encode('new content')]
       ]);
 
-      const result = formatDiff(left, right, { wordDiff: true });
+      const result = formatDiff(left, right, { diffMode: 'words' });
 
       assert.ok(result.output.includes('{+new content+}'));
     });
@@ -353,7 +375,7 @@ describe('format module', () => {
       ]);
       const right = new Map();
 
-      const result = formatDiff(left, right, { wordDiff: true });
+      const result = formatDiff(left, right, { diffMode: 'words' });
 
       assert.ok(result.output.includes('[-old content-]'));
     });
@@ -368,7 +390,7 @@ describe('format module', () => {
         ['file.js', new TextEncoder().encode(longPrefix + 'NEW' + longSuffix)]
       ]);
 
-      const result = formatDiff(left, right, { wordDiff: true, wordDiffContext: 10 });
+      const result = formatDiff(left, right, { diffMode: 'words', wordDiffContext: 10 });
 
       assert.ok(result.output.includes('...'));
       assert.ok(result.output.includes('[-OLD-]'));

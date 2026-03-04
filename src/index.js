@@ -32,7 +32,7 @@ import { extractTarball } from './tar.js';
 import { formatDiff } from './format.js';
 import { DiffError, isDiffError, assertDiff, sanitizeCredentials } from './errors.js';
 import { isBinaryPath, shouldPrintPatch, getBinaryExtensions } from './binary.js';
-import { computeCharChanges, computeDiff, computeTreeDiff, computeFileDiff, decodeBytes } from './diff.js';
+import { computeCharChanges, computeLineChanges, computeDiff, computeTreeDiff, computeFileDiff, decodeBytes } from './diff.js';
 
 /**
  * Source configuration for fetching a tarball.
@@ -51,8 +51,11 @@ import { computeCharChanges, computeDiff, computeTreeDiff, computeFileDiff, deco
  * @property {string} [dstPrefix] - Destination prefix (--diff-dst-prefix, default: 'b/')
  * @property {boolean} [text] - Treat all files as text (--diff-text)
  * @property {boolean} [structured] - Include structured per-file change data in result
- * @property {boolean} [wordDiff] - Use word-diff text format with [-removed-]{+added+} markers
+ * @property {'lines'|'words'|'auto'} [diffMode] - Diff output mode: 'lines' (default, standard unified), 'words' (force word-diff on all files), 'auto' (word-diff for minified files, unified for normal files)
  * @property {number} [wordDiffContext] - Characters of context around each change in word-diff mode (default: 40)
+ * @property {number} [maxTarballSize] - Maximum tarball size in bytes (default: 20MB)
+ * @property {number} [minifiedMaxLines] - Max line count to consider a file minified in structured mode (default: 5)
+ * @property {number} [minifiedMinSize] - Min byte size to consider a file minified in structured mode (default: 5000)
  */
 
 /**
@@ -148,6 +151,12 @@ export async function diff(left, right, options = {}) {
     'Right source configuration is required'
   );
 
+  // Thread maxTarballSize from options to source configs
+  if (options.maxTarballSize) {
+    left = { ...left, maxSize: options.maxTarballSize };
+    right = { ...right, maxSize: options.maxTarballSize };
+  }
+
   // Fetch and extract both tarballs in parallel
   const [leftFiles, rightFiles] = await Promise.all([
     acquireFiles(left),
@@ -192,6 +201,12 @@ export async function diffWithStats(left, right, options = {}) {
     'FETCH',
     'Right source configuration is required'
   );
+
+  // Thread maxTarballSize from options to source configs
+  if (options.maxTarballSize) {
+    left = { ...left, maxSize: options.maxTarballSize };
+    right = { ...right, maxSize: options.maxTarballSize };
+  }
 
   // Fetch and extract both tarballs in parallel
   const [leftFiles, rightFiles] = await Promise.all([
@@ -246,6 +261,7 @@ export {
 // Re-export diff utilities for advanced usage
 export {
   computeCharChanges,
+  computeLineChanges,
   computeDiff,
   computeTreeDiff,
   computeFileDiff,

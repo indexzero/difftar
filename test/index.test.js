@@ -18,6 +18,7 @@ import {
   shouldPrintPatch,
   getBinaryExtensions,
   computeCharChanges,
+  computeLineChanges,
   computeDiff,
   computeTreeDiff,
   computeFileDiff,
@@ -81,6 +82,7 @@ describe('index module', () => {
 
     it('should export diff utilities', () => {
       assert.strictEqual(typeof computeCharChanges, 'function');
+      assert.strictEqual(typeof computeLineChanges, 'function');
       assert.strictEqual(typeof computeDiff, 'function');
       assert.strictEqual(typeof computeTreeDiff, 'function');
       assert.strictEqual(typeof computeFileDiff, 'function');
@@ -296,6 +298,13 @@ describe('index module', () => {
       assert.ok(changes.length > 0);
       assert.strictEqual(changes[0].removed, '1');
       assert.strictEqual(changes[0].added, '2');
+    });
+
+    it('computeLineChanges should return line-level change pairs', () => {
+      const changes = computeLineChanges('line1\nline2\n', 'line1\nchanged\n');
+      assert.ok(changes.length > 0);
+      assert.ok(changes[0].removed.includes('line2'));
+      assert.ok(changes[0].added.includes('changed'));
     });
   });
 });

@@ -8,7 +8,7 @@
  * @module diff
  */
 
-import { createTwoFilesPatch, diffChars } from 'diff';
+import { createTwoFilesPatch, diffChars, diffLines } from 'diff';
 import { DiffError } from './errors.js';
 
 /**
@@ -202,6 +202,63 @@ export function computeCharChanges(oldContent, newContent) {
   const rawChanges = diffChars(oldNormalized, newNormalized);
 
   /** @type {CharChange[]} */
+  const result = [];
+
+  let i = 0;
+  while (i < rawChanges.length) {
+    const seg = rawChanges[i];
+
+    if (seg.removed) {
+      // Check if next segment is an addition (paired change)
+      const next = rawChanges[i + 1];
+      if (next && next.added) {
+        result.push({ removed: seg.value, added: next.value });
+        i += 2;
+      } else {
+        result.push({ removed: seg.value, added: '' });
+        i++;
+      }
+    } else if (seg.added) {
+      result.push({ removed: '', added: seg.value });
+      i++;
+    } else {
+      // Unchanged segment - skip
+      i++;
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Paired line-level change.
+ * @typedef {Object} LineChange
+ * @property {string} removed - Group of removed lines (may be empty)
+ * @property {string} added - Group of added lines (may be empty)
+ */
+
+/**
+ * Compute line-level changes between two content strings.
+ *
+ * Uses jsdiff's diffLines to find line-level differences. Collapses the raw
+ * change array into paired {removed, added} objects, same shape as
+ * computeCharChanges but at line granularity.
+ *
+ * @param {string} oldContent - Old content
+ * @param {string} newContent - New content
+ * @returns {LineChange[]} Array of change pairs; empty if contents are identical
+ */
+export function computeLineChanges(oldContent, newContent) {
+  const oldNormalized = normalizeLineEndings(oldContent);
+  const newNormalized = normalizeLineEndings(newContent);
+
+  if (oldNormalized === newNormalized) {
+    return [];
+  }
+
+  const rawChanges = diffLines(oldNormalized, newNormalized);
+
+  /** @type {LineChange[]} */
   const result = [];
 
   let i = 0;
