@@ -18,6 +18,26 @@ import { shouldPrintPatch } from './binary.js';
 import { computeCharChanges, computeLineChanges, computeFileDiff, decodeBytes, hasChanges, normalizeLineEndings } from './diff.js';
 
 /**
+ * Return the length of the longest line in a string.
+ * Single-pass scan, no allocations.
+ * @param {string} content
+ * @returns {number}
+ */
+function maxLineLength(content) {
+  if (!content) return 0;
+  let max = 0;
+  let lineStart = 0;
+  for (let i = 0; i <= content.length; i++) {
+    if (i === content.length || content[i] === '\n') {
+      const len = i - lineStart;
+      if (len > max) max = len;
+      lineStart = i + 1;
+    }
+  }
+  return max;
+}
+
+/**
  * Formatting options for diff output.
  * @typedef {Object} FormatOptions
  * @property {boolean} [nameOnly] - Only show file names, not content (--diff-name-only)
@@ -304,7 +324,7 @@ export function formatDiff(leftTree, rightTree, options = {}) {
     text = false,
     structured = false,
     diffMode = 'lines',
-    minifiedMaxLines = 5,
+    longLineThreshold = 500,
     minifiedMinSize = 5000
   } = options;
 
@@ -377,12 +397,14 @@ export function formatDiff(leftTree, rightTree, options = {}) {
     const oldContent = !isBinary && left ? decodeBytes(left) : '';
     const newContent = !isBinary && right ? decodeBytes(right) : '';
 
-    // Minified heuristic (shared by structured + auto diff mode)
-    const oldLines = oldContent ? oldContent.split('\n').length : 0;
-    const newLines = newContent ? newContent.split('\n').length : 0;
-    const isMinified = !isBinary && status === 'modified' &&
-      ((oldLines <= minifiedMaxLines && oldContent.length > minifiedMinSize) ||
-       (newLines <= minifiedMaxLines && newContent.length > minifiedMinSize));
+    // Long-line heuristic (shared by structured + auto diff mode).
+    // Detects files where any single line exceeds longLineThreshold chars.
+    // These produce bloated unified diffs (entire line as +/- for a tiny change),
+    // so word-diff is more appropriate. Covers truly minified single-line bundles
+    // AND semi-structured files with very long lines (e.g. HTML with inlined RSC).
+    const hasLongLines = !isBinary && status === 'modified' &&
+      (maxLineLength(oldContent) > longLineThreshold || maxLineLength(newContent) > longLineThreshold) &&
+      (oldContent.length > minifiedMinSize || newContent.length > minifiedMinSize);
 
     // Build structured entry if requested
     if (structured) {
@@ -400,7 +422,7 @@ export function formatDiff(leftTree, rightTree, options = {}) {
           changes = [{ removed: oldContent, added: '' }];
           diffLevel = 'char';
         } else {
-          if (isMinified) {
+          if (hasLongLines) {
             changes = computeCharChanges(oldContent, newContent);
             diffLevel = 'char';
           } else {
@@ -423,7 +445,7 @@ export function formatDiff(leftTree, rightTree, options = {}) {
       continue;
     }
 
-    const useWordDiff = diffMode === 'words' || (diffMode === 'auto' && isMinified);
+    const useWordDiff = diffMode === 'words' || (diffMode === 'auto' && hasLongLines);
 
     if (useWordDiff) {
       const out = formatWordDiffText(path, oldContent, newContent, options);

@@ -54,8 +54,8 @@ import { computeCharChanges, computeLineChanges, computeDiff, computeTreeDiff, c
  * @property {'lines'|'words'|'auto'} [diffMode] - Diff output mode: 'lines' (default, standard unified), 'words' (force word-diff on all files), 'auto' (word-diff for minified files, unified for normal files)
  * @property {number} [wordDiffContext] - Characters of context around each change in word-diff mode (default: 40)
  * @property {number} [maxTarballSize] - Maximum tarball size in bytes (default: 20MB)
- * @property {number} [minifiedMaxLines] - Max line count to consider a file minified in structured mode (default: 5)
- * @property {number} [minifiedMinSize] - Min byte size to consider a file minified in structured mode (default: 5000)
+ * @property {number} [longLineThreshold] - Max line length (chars) before switching to word-diff in auto mode (default: 500)
+ * @property {number} [minifiedMinSize] - Min file size (bytes) for the long-line heuristic to apply (default: 5000)
  */
 
 /**
