@@ -8,7 +8,7 @@
  * @module diff
  */
 
-import { createTwoFilesPatch } from 'diff';
+import { createTwoFilesPatch, diffChars } from 'diff';
 import { DiffError } from './errors.js';
 
 /**
@@ -165,6 +165,69 @@ export function hasChanges(patch) {
   // Look for hunk headers (lines starting with @@)
   // If there are no hunks, the files are identical
   return patch.includes('\n@@ ');
+}
+
+/**
+ * A single character-level change pair.
+ * @typedef {Object} CharChange
+ * @property {string} removed - Text that was removed (empty string for pure additions)
+ * @property {string} added - Text that was added (empty string for pure deletions)
+ */
+
+/**
+ * Compute character-level changes between two strings.
+ *
+ * Normalizes line endings, then uses jsdiff's diffChars to find character-level
+ * differences. Collapses the raw change array into paired {removed, added} objects
+ * suitable for structured analysis.
+ *
+ * @param {string} oldContent - Old content
+ * @param {string} newContent - New content
+ * @returns {CharChange[]} Array of change pairs; empty if contents are identical
+ *
+ * @example
+ * ```js
+ * const changes = computeCharChanges('const x = 1;', 'const x = 2;');
+ * // [{ removed: '1', added: '2' }]
+ * ```
+ */
+export function computeCharChanges(oldContent, newContent) {
+  const oldNormalized = normalizeLineEndings(oldContent);
+  const newNormalized = normalizeLineEndings(newContent);
+
+  if (oldNormalized === newNormalized) {
+    return [];
+  }
+
+  const rawChanges = diffChars(oldNormalized, newNormalized);
+
+  /** @type {CharChange[]} */
+  const result = [];
+
+  let i = 0;
+  while (i < rawChanges.length) {
+    const seg = rawChanges[i];
+
+    if (seg.removed) {
+      // Check if next segment is an addition (paired change)
+      const next = rawChanges[i + 1];
+      if (next && next.added) {
+        result.push({ removed: seg.value, added: next.value });
+        i += 2;
+      } else {
+        result.push({ removed: seg.value, added: '' });
+        i++;
+      }
+    } else if (seg.added) {
+      result.push({ removed: '', added: seg.value });
+      i++;
+    } else {
+      // Unchanged segment - skip
+      i++;
+    }
+  }
+
+  return result;
 }
 
 /**

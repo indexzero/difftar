@@ -32,7 +32,7 @@ import { extractTarball } from './tar.js';
 import { formatDiff } from './format.js';
 import { DiffError, isDiffError, assertDiff, sanitizeCredentials } from './errors.js';
 import { isBinaryPath, shouldPrintPatch, getBinaryExtensions } from './binary.js';
-import { computeDiff, computeTreeDiff, computeFileDiff, decodeBytes } from './diff.js';
+import { computeCharChanges, computeDiff, computeTreeDiff, computeFileDiff, decodeBytes } from './diff.js';
 
 /**
  * Source configuration for fetching a tarball.
@@ -50,6 +50,9 @@ import { computeDiff, computeTreeDiff, computeFileDiff, decodeBytes } from './di
  * @property {string} [srcPrefix] - Source prefix (--diff-src-prefix, default: 'a/')
  * @property {string} [dstPrefix] - Destination prefix (--diff-dst-prefix, default: 'b/')
  * @property {boolean} [text] - Treat all files as text (--diff-text)
+ * @property {boolean} [structured] - Include structured per-file change data in result
+ * @property {boolean} [wordDiff] - Use word-diff text format with [-removed-]{+added+} markers
+ * @property {number} [wordDiffContext] - Characters of context around each change in word-diff mode (default: 40)
  */
 
 /**
@@ -242,6 +245,7 @@ export {
 
 // Re-export diff utilities for advanced usage
 export {
+  computeCharChanges,
   computeDiff,
   computeTreeDiff,
   computeFileDiff,

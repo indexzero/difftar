@@ -31,7 +31,7 @@
  *   difftar --diff lodash@4.17.20 --diff lodash@4.17.21 --diff-name-only
  */
 
-import { diff } from '../src/index.js';
+import { diff, diffWithStats } from '../src/index.js';
 
 /**
  * Parse command line arguments
@@ -83,6 +83,15 @@ function parseArgs(args) {
       i++;
     } else if (arg === '--diff-text') {
       result.options.text = true;
+      i++;
+    } else if (arg === '--structured') {
+      result.options.structured = true;
+      i++;
+    } else if (arg === '--word-diff') {
+      result.options.wordDiff = true;
+      i++;
+    } else if (arg.startsWith('--word-diff-context=')) {
+      result.options.wordDiffContext = parseInt(arg.slice('--word-diff-context='.length), 10);
       i++;
     } else if (arg === '--diff' && args[i + 1]) {
       diffSpecs.push(args[i + 1]);
@@ -194,6 +203,9 @@ Options:
   --diff-src-prefix=X      Source prefix (default: a/)
   --diff-dst-prefix=X      Destination prefix (default: b/)
   --diff-text              Treat all files as text (even binary prey!)
+  --structured             Output structured JSON with per-file char-level changes
+  --word-diff              Use word-diff format with [-removed-]{+added+} markers
+  --word-diff-context=N    Chars of context around changes in word-diff (default: 40)
   --auth=bearer|basic      Authentication type for private registries
   --token=TOKEN            Auth token or base64 credentials
   --help, -h               Show this help
@@ -259,8 +271,13 @@ async function main() {
   }
 
   try {
-    const output = await diff(leftConfig, rightConfig, parsed.options);
-    process.stdout.write(output);
+    if (parsed.options.structured) {
+      const result = await diffWithStats(leftConfig, rightConfig, parsed.options);
+      process.stdout.write(JSON.stringify(result, null, 2) + '\n');
+    } else {
+      const output = await diff(leftConfig, rightConfig, parsed.options);
+      process.stdout.write(output);
+    }
   } catch (error) {
     console.error(`Error: ${error.message}`);
     if (error.phase) {

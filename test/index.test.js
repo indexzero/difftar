@@ -17,6 +17,7 @@ import {
   isBinaryPath,
   shouldPrintPatch,
   getBinaryExtensions,
+  computeCharChanges,
   computeDiff,
   computeTreeDiff,
   computeFileDiff,
@@ -79,6 +80,7 @@ describe('index module', () => {
     });
 
     it('should export diff utilities', () => {
+      assert.strictEqual(typeof computeCharChanges, 'function');
       assert.strictEqual(typeof computeDiff, 'function');
       assert.strictEqual(typeof computeTreeDiff, 'function');
       assert.strictEqual(typeof computeFileDiff, 'function');
@@ -288,6 +290,13 @@ describe('index module', () => {
       assert.ok(patch.includes('-old'));
       assert.ok(patch.includes('+new'));
     });
+
+    it('computeCharChanges should return change pairs', () => {
+      const changes = computeCharChanges('const x = 1;', 'const x = 2;');
+      assert.ok(changes.length > 0);
+      assert.strictEqual(changes[0].removed, '1');
+      assert.strictEqual(changes[0].added, '2');
+    });
   });
 });
 
@@ -465,6 +474,40 @@ describe('Integration: diff with inline transport', () => {
     assert.ok(!output.includes('Binary files'));
     assert.ok(output.includes('-old binary data'));
     assert.ok(output.includes('+new binary data'));
+  });
+
+  it('should return structured files array with diffWithStats', async () => {
+    const leftTarGz = await createTarGz([
+      { name: 'package/index.js', content: 'const x = 1;' },
+      { name: 'package/unchanged.js', content: 'same' }
+    ]);
+
+    const rightTarGz = await createTarGz([
+      { name: 'package/index.js', content: 'const x = 2;' },
+      { name: 'package/unchanged.js', content: 'same' }
+    ]);
+
+    const result = await diffWithStats(
+      { transport: 'inline', data: leftTarGz },
+      { transport: 'inline', data: rightTarGz },
+      { structured: true }
+    );
+
+    assert.ok(Array.isArray(result.files));
+    assert.strictEqual(result.filesChanged, 1);
+
+    // Find the modified file
+    const modified = result.files.find(f => f.status === 'modified');
+    assert.ok(modified);
+    assert.strictEqual(modified.path, 'index.js');
+    assert.strictEqual(modified.isBinary, false);
+    assert.ok(modified.changes.length > 0);
+
+    // Find the unchanged file
+    const unchanged = result.files.find(f => f.status === 'unchanged');
+    assert.ok(unchanged);
+    assert.strictEqual(unchanged.path, 'unchanged.js');
+    assert.deepStrictEqual(unchanged.changes, []);
   });
 
   it('should return empty output for identical packages', async () => {
