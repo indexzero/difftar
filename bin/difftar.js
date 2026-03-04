@@ -84,6 +84,9 @@ function parseArgs(args) {
     } else if (arg === '--diff-text') {
       result.options.text = true;
       i++;
+    } else if (arg.startsWith('--max-tarball-size=')) {
+      result.options.maxTarballSize = parseInt(arg.slice('--max-tarball-size='.length), 10);
+      i++;
     } else if (arg === '--diff' && args[i + 1]) {
       diffSpecs.push(args[i + 1]);
       i += 2;
@@ -194,6 +197,7 @@ Options:
   --diff-src-prefix=X      Source prefix (default: a/)
   --diff-dst-prefix=X      Destination prefix (default: b/)
   --diff-text              Treat all files as text (even binary prey!)
+  --max-tarball-size=N     Max tarball size in bytes (default: 20MB)
   --auth=bearer|basic      Authentication type for private registries
   --token=TOKEN            Auth token or base64 credentials
   --help, -h               Show this help

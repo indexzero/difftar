@@ -50,6 +50,7 @@ import { computeDiff, computeTreeDiff, computeFileDiff, decodeBytes } from './di
  * @property {string} [srcPrefix] - Source prefix (--diff-src-prefix, default: 'a/')
  * @property {string} [dstPrefix] - Destination prefix (--diff-dst-prefix, default: 'b/')
  * @property {boolean} [text] - Treat all files as text (--diff-text)
+ * @property {number} [maxTarballSize] - Maximum tarball size in bytes (default: 20MB)
  */
 
 /**
@@ -145,6 +146,12 @@ export async function diff(left, right, options = {}) {
     'Right source configuration is required'
   );
 
+  // Thread maxTarballSize from options to source configs
+  if (options.maxTarballSize) {
+    left = { ...left, maxSize: options.maxTarballSize };
+    right = { ...right, maxSize: options.maxTarballSize };
+  }
+
   // Fetch and extract both tarballs in parallel
   const [leftFiles, rightFiles] = await Promise.all([
     acquireFiles(left),
@@ -189,6 +196,12 @@ export async function diffWithStats(left, right, options = {}) {
     'FETCH',
     'Right source configuration is required'
   );
+
+  // Thread maxTarballSize from options to source configs
+  if (options.maxTarballSize) {
+    left = { ...left, maxSize: options.maxTarballSize };
+    right = { ...right, maxSize: options.maxTarballSize };
+  }
 
   // Fetch and extract both tarballs in parallel
   const [leftFiles, rightFiles] = await Promise.all([

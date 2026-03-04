@@ -18,8 +18,9 @@ import { AwsClient } from 'aws4fetch';
 import { DiffError, assertDiff } from './errors.js';
 
 /**
- * Maximum tarball size in bytes.
+ * Default maximum tarball size in bytes.
  * Based on npm-high-impact analysis: 20MB covers ~p98 of packages.
+ * Override per-request via SourceConfig.maxSize.
  * @type {number}
  */
 export const MAX_TARBALL_SIZE = 20 * 1024 * 1024; // 20MB
@@ -48,6 +49,7 @@ export const MAX_TARBALL_SIZE = 20 * 1024 * 1024; // 20MB
  * @property {string} [credential] - Auth credential (token for bearer, base64 user:pass for basic)
  * @property {S3Config} [s3] - S3 configuration (required for s3 transport)
  * @property {Uint8Array | string} [data] - Tarball data as Uint8Array or base64 string (inline transport)
+ * @property {number} [maxSize] - Maximum tarball size in bytes (default: MAX_TARBALL_SIZE)
  */
 
 /**
@@ -119,7 +121,7 @@ export function applyAuth(headers, auth, credential) {
  * const { stream, size } = await fetchUrl('https://registry.npmjs.org/lodash/-/lodash-4.17.21.tgz');
  * ```
  */
-export async function fetchUrl(url, headers = new Headers()) {
+export async function fetchUrl(url, headers = new Headers(), maxSize = MAX_TARBALL_SIZE) {
   /** @type {Response} */
   let response;
 
@@ -155,10 +157,10 @@ export async function fetchUrl(url, headers = new Headers()) {
   const contentLength = response.headers.get('Content-Length');
   const size = contentLength ? parseInt(contentLength, 10) : null;
 
-  if (size !== null && size > MAX_TARBALL_SIZE) {
+  if (size !== null && size > maxSize) {
     throw new DiffError(
       'SIZE',
-      `Tarball size ${formatBytes(size)} exceeds limit of ${formatBytes(MAX_TARBALL_SIZE)}`
+      `Tarball size ${formatBytes(size)} exceeds limit of ${formatBytes(maxSize)}`
     );
   }
 
@@ -266,6 +268,9 @@ export async function fetchTarball(config) {
   const headers = new Headers();
   applyAuth(headers, config.auth || 'none', config.credential);
 
+  // Per-request size override (falls back to module default)
+  const maxSize = config.maxSize || MAX_TARBALL_SIZE;
+
   // Dispatch to transport
   switch (config.transport) {
     case 'url':
@@ -274,7 +279,7 @@ export async function fetchTarball(config) {
         'FETCH',
         'URL source is required for url transport'
       );
-      return fetchUrl(config.source, headers);
+      return fetchUrl(config.source, headers, maxSize);
 
     case 's3':
       assertDiff(
@@ -288,7 +293,7 @@ export async function fetchTarball(config) {
         'S3 configuration is required for s3 transport'
       );
       // @ts-expect-error - assertDiff ensures config.s3 is defined
-      return fetchS3(config.source, config.s3);
+      return fetchS3(config.source, config.s3, maxSize);
 
     case 'inline':
       assertDiff(
@@ -296,7 +301,7 @@ export async function fetchTarball(config) {
         'FETCH',
         'Inline data is required for inline transport'
       );
-      return fetchInline(config.data);
+      return fetchInline(config.data, maxSize);
 
     case 'file':
       assertDiff(
@@ -304,7 +309,7 @@ export async function fetchTarball(config) {
         'FETCH',
         'File path is required for file transport'
       );
-      return fetchFile(config.source);
+      return fetchFile(config.source, maxSize);
 
     default:
       throw new DiffError('FETCH', `Unknown transport: ${config.transport}`);
@@ -366,7 +371,7 @@ function base64ToUint8Array(base64) {
  * const result = fetchInline(base64EncodedTarball);
  * ```
  */
-function fetchInline(data) {
+function fetchInline(data, maxSize = MAX_TARBALL_SIZE) {
   assertDiff(
     data !== undefined && data !== null,
     'FETCH',
@@ -389,10 +394,10 @@ function fetchInline(data) {
   }
 
   // Check size limit
-  if (bytes.length > MAX_TARBALL_SIZE) {
+  if (bytes.length > maxSize) {
     throw new DiffError(
       'SIZE',
-      `Inline data size ${formatBytes(bytes.length)} exceeds limit of ${formatBytes(MAX_TARBALL_SIZE)}`
+      `Inline data size ${formatBytes(bytes.length)} exceeds limit of ${formatBytes(maxSize)}`
     );
   }
 
@@ -503,7 +508,7 @@ function convertS3Url(source, endpoint, region = 'us-east-1') {
  * });
  * ```
  */
-async function fetchS3(source, s3Config) {
+async function fetchS3(source, s3Config, maxSize = MAX_TARBALL_SIZE) {
   assertDiff(
     s3Config && typeof s3Config === 'object',
     'FETCH',
@@ -577,10 +582,10 @@ async function fetchS3(source, s3Config) {
   const contentLength = response.headers.get('Content-Length');
   const size = contentLength ? parseInt(contentLength, 10) : null;
 
-  if (size !== null && size > MAX_TARBALL_SIZE) {
+  if (size !== null && size > maxSize) {
     throw new DiffError(
       'SIZE',
-      `S3 object size ${formatBytes(size)} exceeds limit of ${formatBytes(MAX_TARBALL_SIZE)}`
+      `S3 object size ${formatBytes(size)} exceeds limit of ${formatBytes(maxSize)}`
     );
   }
 
@@ -612,7 +617,7 @@ async function fetchS3(source, s3Config) {
  * const result = await fetchFile('./local-package.tgz');
  * ```
  */
-async function fetchFile(source) {
+async function fetchFile(source, maxSize = MAX_TARBALL_SIZE) {
   assertDiff(
     typeof source === 'string' && source.length > 0,
     'FETCH',
@@ -666,10 +671,10 @@ async function fetchFile(source) {
   }
 
   // Check size limit
-  if (stats.size > MAX_TARBALL_SIZE) {
+  if (stats.size > maxSize) {
     throw new DiffError(
       'SIZE',
-      `File size ${formatBytes(stats.size)} exceeds limit of ${formatBytes(MAX_TARBALL_SIZE)}`
+      `File size ${formatBytes(stats.size)} exceeds limit of ${formatBytes(maxSize)}`
     );
   }
 
