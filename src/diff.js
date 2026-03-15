@@ -172,6 +172,8 @@ export function hasChanges(patch) {
  * @typedef {Object} CharChange
  * @property {string} removed - Text that was removed (empty string for pure additions)
  * @property {string} added - Text that was added (empty string for pure deletions)
+ * @property {number} line - 1-based line number in the old content where this change starts
+ * @property {number} column - 1-based column number in the old content where this change starts
  */
 
 /**
@@ -188,7 +190,7 @@ export function hasChanges(patch) {
  * @example
  * ```js
  * const changes = computeCharChanges('const x = 1;', 'const x = 2;');
- * // [{ removed: '1', added: '2' }]
+ * // [{ removed: '1', added: '2', line: 1, column: 11 }]
  * ```
  */
 export function computeCharChanges(oldContent, newContent) {
@@ -204,25 +206,50 @@ export function computeCharChanges(oldContent, newContent) {
   /** @type {CharChange[]} */
   const result = [];
 
+  // Track position in the old content for line/column reporting
+  let line = 1;
+  let column = 1;
+
+  /**
+   * Advance line/column counters through old-content text.
+   * @param {string} text
+   */
+  function advancePosition(text) {
+    for (let c = 0; c < text.length; c++) {
+      if (text[c] === '\n') {
+        line++;
+        column = 1;
+      } else {
+        column++;
+      }
+    }
+  }
+
   let i = 0;
   while (i < rawChanges.length) {
     const seg = rawChanges[i];
 
     if (seg.removed) {
+      const changeLine = line;
+      const changeColumn = column;
+      // Advance past the removed text in the old content
+      advancePosition(seg.value);
       // Check if next segment is an addition (paired change)
       const next = rawChanges[i + 1];
       if (next && next.added) {
-        result.push({ removed: seg.value, added: next.value });
+        result.push({ removed: seg.value, added: next.value, line: changeLine, column: changeColumn });
         i += 2;
       } else {
-        result.push({ removed: seg.value, added: '' });
+        result.push({ removed: seg.value, added: '', line: changeLine, column: changeColumn });
         i++;
       }
     } else if (seg.added) {
-      result.push({ removed: '', added: seg.value });
+      // Pure addition: position is where the insertion happens in the old content
+      result.push({ removed: '', added: seg.value, line, column });
       i++;
     } else {
-      // Unchanged segment - skip
+      // Unchanged segment - advance position in old content
+      advancePosition(seg.value);
       i++;
     }
   }
@@ -235,6 +262,8 @@ export function computeCharChanges(oldContent, newContent) {
  * @typedef {Object} LineChange
  * @property {string} removed - Group of removed lines (may be empty)
  * @property {string} added - Group of added lines (may be empty)
+ * @property {number} line - 1-based line number in the old content where this change starts
+ * @property {number} column - 1-based column number in the old content where this change starts (always 1 for line-level changes)
  */
 
 /**
@@ -261,25 +290,41 @@ export function computeLineChanges(oldContent, newContent) {
   /** @type {LineChange[]} */
   const result = [];
 
+  // Track line position in the old content
+  let line = 1;
+
+  /**
+   * Count newlines in text to advance line position.
+   * @param {string} text
+   */
+  function advanceLines(text) {
+    for (let c = 0; c < text.length; c++) {
+      if (text[c] === '\n') line++;
+    }
+  }
+
   let i = 0;
   while (i < rawChanges.length) {
     const seg = rawChanges[i];
 
     if (seg.removed) {
+      const changeLine = line;
+      advanceLines(seg.value);
       // Check if next segment is an addition (paired change)
       const next = rawChanges[i + 1];
       if (next && next.added) {
-        result.push({ removed: seg.value, added: next.value });
+        result.push({ removed: seg.value, added: next.value, line: changeLine, column: 1 });
         i += 2;
       } else {
-        result.push({ removed: seg.value, added: '' });
+        result.push({ removed: seg.value, added: '', line: changeLine, column: 1 });
         i++;
       }
     } else if (seg.added) {
-      result.push({ removed: '', added: seg.value });
+      result.push({ removed: '', added: seg.value, line, column: 1 });
       i++;
     } else {
-      // Unchanged segment - skip
+      // Unchanged segment - advance line position
+      advanceLines(seg.value);
       i++;
     }
   }

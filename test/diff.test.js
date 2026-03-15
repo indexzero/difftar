@@ -219,6 +219,8 @@ describe('diff module', () => {
       assert.strictEqual(changes.length, 1);
       assert.strictEqual(changes[0].removed, '1');
       assert.strictEqual(changes[0].added, '2');
+      assert.strictEqual(changes[0].line, 1);
+      assert.strictEqual(changes[0].column, 11);
     });
 
     it('should detect multiple changes', () => {
@@ -243,6 +245,8 @@ describe('diff module', () => {
       assert.strictEqual(changes.length, 1);
       assert.strictEqual(changes[0].removed, '');
       assert.strictEqual(changes[0].added, 'new text');
+      assert.strictEqual(changes[0].line, 1);
+      assert.strictEqual(changes[0].column, 1);
     });
 
     it('should handle pure deletion', () => {
@@ -250,6 +254,8 @@ describe('diff module', () => {
       assert.strictEqual(changes.length, 1);
       assert.strictEqual(changes[0].removed, 'old text');
       assert.strictEqual(changes[0].added, '');
+      assert.strictEqual(changes[0].line, 1);
+      assert.strictEqual(changes[0].column, 1);
     });
 
     it('should handle long minified line with small change', () => {
@@ -261,11 +267,33 @@ describe('diff module', () => {
       assert.strictEqual(changes.length, 1);
       assert.strictEqual(changes[0].removed, '1');
       assert.strictEqual(changes[0].added, '2');
+      assert.strictEqual(changes[0].line, 1);
+      assert.strictEqual(changes[0].column, prefix.length + 'var b='.length + 1);
     });
 
     it('should normalize CRLF before diffing', () => {
       const changes = computeCharChanges('line1\r\nline2', 'line1\nline2');
       assert.deepStrictEqual(changes, []);
+    });
+
+    it('should report correct line and column for multiline content', () => {
+      const old = 'aaa\nbbb\nccc';
+      const neo = 'aaa\nBBB\nccc';
+      const changes = computeCharChanges(old, neo);
+      assert.strictEqual(changes.length, 1);
+      assert.strictEqual(changes[0].removed, 'bbb');
+      assert.strictEqual(changes[0].added, 'BBB');
+      assert.strictEqual(changes[0].line, 2);
+      assert.strictEqual(changes[0].column, 1);
+    });
+
+    it('should report correct column for mid-line change on later lines', () => {
+      const old = 'first\nsecond = 1;';
+      const neo = 'first\nsecond = 2;';
+      const changes = computeCharChanges(old, neo);
+      assert.strictEqual(changes.length, 1);
+      assert.strictEqual(changes[0].line, 2);
+      assert.strictEqual(changes[0].column, 10);
     });
   });
 
@@ -275,6 +303,8 @@ describe('diff module', () => {
       assert.strictEqual(changes.length, 1);
       assert.ok(changes[0].removed.includes('line2'));
       assert.ok(changes[0].added.includes('changed'));
+      assert.strictEqual(changes[0].line, 2);
+      assert.strictEqual(changes[0].column, 1);
     });
 
     it('should return empty array for identical content', () => {
