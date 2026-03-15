@@ -8,6 +8,8 @@ import {
   decodeBytes,
   normalizeLineEndings,
   areIdentical,
+  computeCharChanges,
+  computeLineChanges,
   computeDiff,
   hasChanges,
   computeTreeDiff,
@@ -208,6 +210,95 @@ describe('diff module', () => {
 
     it('should return false for empty patch', () => {
       assert.strictEqual(hasChanges(''), false);
+    });
+  });
+
+  describe('computeCharChanges', () => {
+    it('should detect simple substitution', () => {
+      const changes = computeCharChanges('const x = 1;', 'const x = 2;');
+      assert.strictEqual(changes.length, 1);
+      assert.strictEqual(changes[0].removed, '1');
+      assert.strictEqual(changes[0].added, '2');
+    });
+
+    it('should detect multiple changes', () => {
+      const changes = computeCharChanges('foo bar baz', 'FOO bar BAZ');
+      assert.ok(changes.length >= 2);
+      // First change: foo -> FOO
+      assert.strictEqual(changes[0].removed, 'foo');
+      assert.strictEqual(changes[0].added, 'FOO');
+      // Last change: baz -> BAZ
+      const last = changes[changes.length - 1];
+      assert.strictEqual(last.removed, 'baz');
+      assert.strictEqual(last.added, 'BAZ');
+    });
+
+    it('should return empty array for identical content', () => {
+      const changes = computeCharChanges('same content', 'same content');
+      assert.deepStrictEqual(changes, []);
+    });
+
+    it('should handle pure addition', () => {
+      const changes = computeCharChanges('', 'new text');
+      assert.strictEqual(changes.length, 1);
+      assert.strictEqual(changes[0].removed, '');
+      assert.strictEqual(changes[0].added, 'new text');
+    });
+
+    it('should handle pure deletion', () => {
+      const changes = computeCharChanges('old text', '');
+      assert.strictEqual(changes.length, 1);
+      assert.strictEqual(changes[0].removed, 'old text');
+      assert.strictEqual(changes[0].added, '');
+    });
+
+    it('should handle long minified line with small change', () => {
+      const prefix = 'var a=function(){return"hello"};';
+      const suffix = 'var c=function(){return"goodbye"};';
+      const old = prefix + 'var b=1;' + suffix;
+      const neo = prefix + 'var b=2;' + suffix;
+      const changes = computeCharChanges(old, neo);
+      assert.strictEqual(changes.length, 1);
+      assert.strictEqual(changes[0].removed, '1');
+      assert.strictEqual(changes[0].added, '2');
+    });
+
+    it('should normalize CRLF before diffing', () => {
+      const changes = computeCharChanges('line1\r\nline2', 'line1\nline2');
+      assert.deepStrictEqual(changes, []);
+    });
+  });
+
+  describe('computeLineChanges', () => {
+    it('should detect changed lines', () => {
+      const changes = computeLineChanges('line1\nline2\nline3\n', 'line1\nchanged\nline3\n');
+      assert.strictEqual(changes.length, 1);
+      assert.ok(changes[0].removed.includes('line2'));
+      assert.ok(changes[0].added.includes('changed'));
+    });
+
+    it('should return empty array for identical content', () => {
+      const changes = computeLineChanges('same\ncontent\n', 'same\ncontent\n');
+      assert.deepStrictEqual(changes, []);
+    });
+
+    it('should handle pure addition', () => {
+      const changes = computeLineChanges('', 'new line\n');
+      assert.strictEqual(changes.length, 1);
+      assert.strictEqual(changes[0].removed, '');
+      assert.ok(changes[0].added.includes('new line'));
+    });
+
+    it('should handle pure deletion', () => {
+      const changes = computeLineChanges('old line\n', '');
+      assert.strictEqual(changes.length, 1);
+      assert.ok(changes[0].removed.includes('old line'));
+      assert.strictEqual(changes[0].added, '');
+    });
+
+    it('should normalize CRLF before diffing', () => {
+      const changes = computeLineChanges('line1\r\nline2\r\n', 'line1\nline2\n');
+      assert.deepStrictEqual(changes, []);
     });
   });
 

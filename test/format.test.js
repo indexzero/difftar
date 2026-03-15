@@ -205,6 +205,199 @@ describe('format module', () => {
     });
   });
 
+  describe('formatDiff with structured option', () => {
+    it('should return files array when structured is true', () => {
+      const left = new Map([
+        ['modified.js', new TextEncoder().encode('old content')],
+        ['deleted.js', new TextEncoder().encode('deleted content')]
+      ]);
+      const right = new Map([
+        ['modified.js', new TextEncoder().encode('new content')],
+        ['added.js', new TextEncoder().encode('added content')]
+      ]);
+
+      const result = formatDiff(left, right, { structured: true });
+
+      assert.ok(result.output.length > 0);
+      assert.ok(Array.isArray(result.files));
+      assert.strictEqual(result.filesChanged, 3);
+    });
+
+    it('should include correct file entries with line-level changes for normal files', () => {
+      const left = new Map([
+        ['file.js', new TextEncoder().encode('const x = 1;')]
+      ]);
+      const right = new Map([
+        ['file.js', new TextEncoder().encode('const x = 2;')]
+      ]);
+
+      const result = formatDiff(left, right, { structured: true });
+
+      assert.strictEqual(result.files.length, 1);
+      const file = result.files[0];
+      assert.strictEqual(file.path, 'file.js');
+      assert.strictEqual(file.status, 'modified');
+      assert.strictEqual(file.isBinary, false);
+      assert.strictEqual(file.diffLevel, 'line');
+      assert.ok(file.changes.length > 0);
+      // Line-level diff returns full lines
+      assert.ok(file.changes[0].removed.includes('const x = 1;'));
+      assert.ok(file.changes[0].added.includes('const x = 2;'));
+    });
+
+    it('should use char-level changes for minified files', () => {
+      // Create content that triggers the minified heuristic:
+      // few lines (<=5) and large size (>5000 bytes)
+      const prefix = 'var a=' + 'x'.repeat(5000) + ';';
+      const left = new Map([
+        ['bundle.js', new TextEncoder().encode(prefix + 'var b=1;')]
+      ]);
+      const right = new Map([
+        ['bundle.js', new TextEncoder().encode(prefix + 'var b=2;')]
+      ]);
+
+      const result = formatDiff(left, right, { structured: true });
+
+      const file = result.files[0];
+      assert.strictEqual(file.diffLevel, 'char');
+      assert.ok(file.changes.length > 0);
+      assert.strictEqual(file.changes[0].removed, '1');
+      assert.strictEqual(file.changes[0].added, '2');
+    });
+
+    it('should handle added files in structured mode', () => {
+      const left = new Map();
+      const right = new Map([
+        ['new.js', new TextEncoder().encode('new content')]
+      ]);
+
+      const result = formatDiff(left, right, { structured: true });
+
+      assert.strictEqual(result.files.length, 1);
+      const file = result.files[0];
+      assert.strictEqual(file.status, 'added');
+      assert.strictEqual(file.changes.length, 1);
+      assert.strictEqual(file.changes[0].removed, '');
+      assert.strictEqual(file.changes[0].added, 'new content');
+    });
+
+    it('should handle deleted files in structured mode', () => {
+      const left = new Map([
+        ['old.js', new TextEncoder().encode('old content')]
+      ]);
+      const right = new Map();
+
+      const result = formatDiff(left, right, { structured: true });
+
+      assert.strictEqual(result.files.length, 1);
+      const file = result.files[0];
+      assert.strictEqual(file.status, 'deleted');
+      assert.strictEqual(file.changes.length, 1);
+      assert.strictEqual(file.changes[0].removed, 'old content');
+      assert.strictEqual(file.changes[0].added, '');
+    });
+
+    it('should mark binary files with isBinary true and empty changes', () => {
+      const left = new Map([
+        ['image.png', new Uint8Array([0x89, 0x50, 0x4E, 0x47])]
+      ]);
+      const right = new Map([
+        ['image.png', new Uint8Array([0x89, 0x50, 0x4E, 0x48])]
+      ]);
+
+      const result = formatDiff(left, right, { structured: true });
+
+      const file = result.files[0];
+      assert.strictEqual(file.isBinary, true);
+      assert.deepStrictEqual(file.changes, []);
+    });
+
+    it('should include unchanged files as unchanged in structured mode', () => {
+      const left = new Map([
+        ['same.js', new TextEncoder().encode('same')]
+      ]);
+      const right = new Map([
+        ['same.js', new TextEncoder().encode('same')]
+      ]);
+
+      const result = formatDiff(left, right, { structured: true });
+
+      assert.strictEqual(result.files.length, 1);
+      assert.strictEqual(result.files[0].status, 'unchanged');
+      assert.deepStrictEqual(result.files[0].changes, []);
+    });
+
+    it('should not include files array when structured is false', () => {
+      const left = new Map([
+        ['file.js', new TextEncoder().encode('old')]
+      ]);
+      const right = new Map([
+        ['file.js', new TextEncoder().encode('new')]
+      ]);
+
+      const result = formatDiff(left, right);
+
+      assert.strictEqual(result.files, undefined);
+    });
+  });
+
+  describe('formatDiff with diffMode option', () => {
+    it('should produce word-diff output with inline markers', () => {
+      const left = new Map([
+        ['file.js', new TextEncoder().encode('const x = 1;')]
+      ]);
+      const right = new Map([
+        ['file.js', new TextEncoder().encode('const x = 2;')]
+      ]);
+
+      const result = formatDiff(left, right, { diffMode: 'words' });
+
+      assert.ok(result.output.includes('[-1-]'));
+      assert.ok(result.output.includes('{+2+}'));
+      assert.ok(result.output.includes('--- a/file.js'));
+      assert.ok(result.output.includes('+++ b/file.js'));
+    });
+
+    it('should show full content as added marker for new files', () => {
+      const left = new Map();
+      const right = new Map([
+        ['new.js', new TextEncoder().encode('new content')]
+      ]);
+
+      const result = formatDiff(left, right, { diffMode: 'words' });
+
+      assert.ok(result.output.includes('{+new content+}'));
+    });
+
+    it('should show full content as deleted marker for removed files', () => {
+      const left = new Map([
+        ['old.js', new TextEncoder().encode('old content')]
+      ]);
+      const right = new Map();
+
+      const result = formatDiff(left, right, { diffMode: 'words' });
+
+      assert.ok(result.output.includes('[-old content-]'));
+    });
+
+    it('should truncate unchanged context with ...', () => {
+      const longPrefix = 'a'.repeat(100);
+      const longSuffix = 'b'.repeat(100);
+      const left = new Map([
+        ['file.js', new TextEncoder().encode(longPrefix + 'OLD' + longSuffix)]
+      ]);
+      const right = new Map([
+        ['file.js', new TextEncoder().encode(longPrefix + 'NEW' + longSuffix)]
+      ]);
+
+      const result = formatDiff(left, right, { diffMode: 'words', wordDiffContext: 10 });
+
+      assert.ok(result.output.includes('...'));
+      assert.ok(result.output.includes('[-OLD-]'));
+      assert.ok(result.output.includes('{+NEW+}'));
+    });
+  });
+
   describe('formatFileDiff', () => {
     it('should format modified file', () => {
       const left = new TextEncoder().encode('old');

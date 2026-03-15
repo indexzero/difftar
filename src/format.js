@@ -13,8 +13,29 @@
  * @module format
  */
 
+import { diffChars } from 'diff';
 import { shouldPrintPatch } from './binary.js';
-import { computeFileDiff, decodeBytes, hasChanges } from './diff.js';
+import { computeCharChanges, computeLineChanges, computeFileDiff, decodeBytes, hasChanges, normalizeLineEndings } from './diff.js';
+
+/**
+ * Return the length of the longest line in a string.
+ * Single-pass scan, no allocations.
+ * @param {string} content
+ * @returns {number}
+ */
+function maxLineLength(content) {
+  if (!content) return 0;
+  let max = 0;
+  let lineStart = 0;
+  for (let i = 0; i <= content.length; i++) {
+    if (i === content.length || content[i] === '\n') {
+      const len = i - lineStart;
+      if (len > max) max = len;
+      lineStart = i + 1;
+    }
+  }
+  return max;
+}
 
 /**
  * Formatting options for diff output.
@@ -162,6 +183,118 @@ export function formatNameOnly(paths) {
 }
 
 /**
+ * Structured per-file diff with change pairs.
+ * @typedef {Object} StructuredFileDiff
+ * @property {string} path
+ * @property {'modified'|'added'|'deleted'|'unchanged'} status
+ * @property {boolean} isBinary
+ * @property {Array<{removed: string, added: string}>} changes
+ * @property {'line'|'char'} [diffLevel]
+ */
+
+/**
+ * Format a word-diff style text output for a single file.
+ *
+ * Uses jsdiff's diffChars to find differences, then renders them
+ * as inline [-removed-]{+added+} markers with surrounding context.
+ *
+ * @param {string} path - File path
+ * @param {string} oldContent - Old file content
+ * @param {string} newContent - New file content
+ * @param {FormatOptions} [options] - Format options
+ * @returns {string} Word-diff formatted text
+ */
+function formatWordDiffText(path, oldContent, newContent, options = {}) {
+  const {
+    srcPrefix = 'a/',
+    dstPrefix = 'b/',
+    noPrefix = false,
+    wordDiffContext = 40
+  } = options;
+
+  const srcPfx = noPrefix ? '' : srcPrefix;
+  const dstPfx = noPrefix ? '' : dstPrefix;
+
+  const lines = [];
+  lines.push(`--- ${oldContent === '' ? '/dev/null' : `${srcPfx}${path}`}`);
+  lines.push(`+++ ${newContent === '' ? '/dev/null' : `${dstPfx}${path}`}`);
+
+  // Pure addition
+  if (oldContent === '') {
+    lines.push(`{+${newContent}+}`);
+    return lines.join('\n') + '\n';
+  }
+
+  // Pure deletion
+  if (newContent === '') {
+    lines.push(`[-${oldContent}-]`);
+    return lines.join('\n') + '\n';
+  }
+
+  const oldNormalized = normalizeLineEndings(oldContent);
+  const newNormalized = normalizeLineEndings(newContent);
+
+  if (oldNormalized === newNormalized) {
+    return '';
+  }
+
+  const rawChanges = diffChars(oldNormalized, newNormalized);
+
+  // Build segments: each is either an unchanged text block or an inline change marker
+  /** @type {Array<{type: 'unchanged'|'change', text: string}>} */
+  const segments = [];
+
+  let i = 0;
+  while (i < rawChanges.length) {
+    const seg = rawChanges[i];
+    if (seg.removed) {
+      const next = rawChanges[i + 1];
+      if (next && next.added) {
+        segments.push({ type: 'change', text: `[-${seg.value}-]{+${next.value}+}` });
+        i += 2;
+      } else {
+        segments.push({ type: 'change', text: `[-${seg.value}-]` });
+        i++;
+      }
+    } else if (seg.added) {
+      segments.push({ type: 'change', text: `{+${seg.value}+}` });
+      i++;
+    } else {
+      segments.push({ type: 'unchanged', text: seg.value });
+      i++;
+    }
+  }
+
+  // Apply context truncation to unchanged segments
+  const outputParts = [];
+  for (let j = 0; j < segments.length; j++) {
+    const seg = segments[j];
+    if (seg.type === 'change') {
+      outputParts.push(seg.text);
+    } else {
+      const hasPrevChange = j > 0 && segments[j - 1].type === 'change';
+      const hasNextChange = j < segments.length - 1 && segments[j + 1].type === 'change';
+      const text = seg.text;
+
+      if (text.length <= wordDiffContext * 2) {
+        outputParts.push(text);
+      } else if (hasPrevChange && hasNextChange) {
+        outputParts.push(text.slice(0, wordDiffContext) + '...' + text.slice(-wordDiffContext));
+      } else if (hasPrevChange) {
+        outputParts.push(text.slice(0, wordDiffContext) + '...');
+      } else if (hasNextChange) {
+        outputParts.push('...' + text.slice(-wordDiffContext));
+      } else {
+        outputParts.push(text.slice(0, wordDiffContext) + '...');
+      }
+    }
+  }
+
+  lines.push(outputParts.join(''));
+  return lines.join('\n') + '\n';
+}
+
+/**
  * Format a complete diff between two file trees.
  *
  * This is the main formatting function that processes all files
@@ -186,7 +319,14 @@ export function formatNameOnly(paths) {
  * ```
  */
 export function formatDiff(leftTree, rightTree, options = {}) {
-  const { nameOnly = false, text = false } = options;
+  const {
+    nameOnly = false,
+    text = false,
+    structured = false,
+    diffMode = 'lines',
+    longLineThreshold = 500,
+    minifiedMinSize = 5000
+  } = options;
 
   // Collect all unique paths
   const allPaths = new Set([...leftTree.keys(), ...rightTree.keys()]);
@@ -199,6 +339,9 @@ export function formatDiff(leftTree, rightTree, options = {}) {
 
   /** @type {string[]} */
   const changedPaths = [];
+
+  /** @type {StructuredFileDiff[]} */
+  const files = [];
 
   let filesAdded = 0;
   let filesDeleted = 0;
@@ -238,13 +381,58 @@ export function formatDiff(leftTree, rightTree, options = {}) {
           }
         }
         if (identical) {
-          continue; // Skip unchanged files
+          status = 'unchanged';
+          if (structured) {
+            files.push({ path, status: 'unchanged', isBinary: false, changes: [] });
+          }
+          continue; // Skip unchanged files in output
         }
       }
     }
 
     // Track changed path
     changedPaths.push(path);
+
+    // Decode content once (needed by structured, word-diff, and auto-mode)
+    const oldContent = !isBinary && left ? decodeBytes(left) : '';
+    const newContent = !isBinary && right ? decodeBytes(right) : '';
+
+    // Long-line heuristic (shared by structured + auto diff mode).
+    // Detects files where any single line exceeds longLineThreshold chars.
+    // These produce bloated unified diffs (entire line as +/- for a tiny change),
+    // so word-diff is more appropriate. Covers truly minified single-line bundles
+    // AND semi-structured files with very long lines (e.g. HTML with inlined RSC).
+    const hasLongLines = !isBinary && status === 'modified' &&
+      (maxLineLength(oldContent) > longLineThreshold || maxLineLength(newContent) > longLineThreshold) &&
+      (oldContent.length > minifiedMinSize || newContent.length > minifiedMinSize);
+
+    // Build structured entry if requested
+    if (structured) {
+      if (isBinary) {
+        files.push({ path, status, isBinary: true, changes: [] });
+      } else {
+        /** @type {Array<{removed: string, added: string}>} */
+        let changes;
+        /** @type {'line'|'char'} */
+        let diffLevel;
+        if (status === 'added') {
+          changes = [{ removed: '', added: newContent }];
+          diffLevel = 'char';
+        } else if (status === 'deleted') {
+          changes = [{ removed: oldContent, added: '' }];
+          diffLevel = 'char';
+        } else {
+          if (hasLongLines) {
+            changes = computeCharChanges(oldContent, newContent);
+            diffLevel = 'char';
+          } else {
+            changes = computeLineChanges(oldContent, newContent);
+            diffLevel = 'line';
+          }
+        }
+        files.push({ path, status, isBinary: false, changes, diffLevel });
+      }
+    }
 
     // Name-only mode: just collect paths
     if (nameOnly) {
@@ -257,21 +445,28 @@ export function formatDiff(leftTree, rightTree, options = {}) {
       continue;
     }
 
-    // Text files: compute and format diff
-    const fileDiff = computeFileDiff(path, left, right, options);
+    const useWordDiff = diffMode === 'words' || (diffMode === 'auto' && hasLongLines);
 
-    if (fileDiff.patch && hasChanges(fileDiff.patch)) {
-      outputParts.push(formatTextDiff(path, fileDiff.patch, status, options));
-    } else if (status === 'added' || status === 'deleted') {
-      // For empty added/deleted files, still show header
-      const emptyPatch = computeFileDiff(
-        path,
-        status === 'deleted' ? left : undefined,
-        status === 'added' ? right : undefined,
-        options
-      );
-      if (emptyPatch.patch) {
-        outputParts.push(formatTextDiff(path, emptyPatch.patch, status, options));
+    if (useWordDiff) {
+      const out = formatWordDiffText(path, oldContent, newContent, options);
+      if (out) outputParts.push(out);
+    } else {
+      // Standard unified diff
+      const fileDiff = computeFileDiff(path, left, right, options);
+
+      if (fileDiff.patch && hasChanges(fileDiff.patch)) {
+        outputParts.push(formatTextDiff(path, fileDiff.patch, status, options));
+      } else if (status === 'added' || status === 'deleted') {
+        // For empty added/deleted files, still show header
+        const emptyPatch = computeFileDiff(
+          path,
+          status === 'deleted' ? left : undefined,
+          status === 'added' ? right : undefined,
+          options
+        );
+        if (emptyPatch.patch) {
+          outputParts.push(formatTextDiff(path, emptyPatch.patch, status, options));
+        }
       }
     }
   }
@@ -284,12 +479,19 @@ export function formatDiff(leftTree, rightTree, options = {}) {
     output = outputParts.join('\n');
   }
 
-  return {
+  /** @type {FormatResult & { files?: StructuredFileDiff[] }} */
+  const result = {
     output,
     filesChanged: changedPaths.length,
     filesAdded,
     filesDeleted
   };
+
+  if (structured) {
+    result.files = files;
+  }
+
+  return result;
 }
 
 /**
