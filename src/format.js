@@ -48,6 +48,11 @@ function maxLineLength(content) {
  * @property {number} [context] - Number of context lines (default: 3)
  * @property {boolean} [ignoreAllSpace] - Ignore all whitespace changes
  * @property {boolean} [ignoreSpaceChange] - Ignore changes in whitespace amount
+ * @property {boolean} [structured] - Return structured per-file diff data with change pairs
+ * @property {'lines'|'words'|'auto'} [diffMode] - Diff mode: 'lines' (default), 'words', or 'auto' (word-diff for long-line files)
+ * @property {number} [longLineThreshold] - Line length threshold for auto word-diff (default: 500)
+ * @property {number} [minifiedMinSize] - Minimum file size for long-line heuristic (default: 5000)
+ * @property {number} [wordDiffContext] - Characters of context around word-diff changes (default: 40)
  */
 
 /**
@@ -188,7 +193,7 @@ export function formatNameOnly(paths) {
  * @property {string} path
  * @property {'modified'|'added'|'deleted'|'unchanged'} status
  * @property {boolean} isBinary
- * @property {Array<{removed: string, added: string}>} changes
+ * @property {Array<{removed: string, added: string, line: number, column: number}>} changes
  * @property {'line'|'char'} [diffLevel]
  */
 
@@ -411,15 +416,15 @@ export function formatDiff(leftTree, rightTree, options = {}) {
       if (isBinary) {
         files.push({ path, status, isBinary: true, changes: [] });
       } else {
-        /** @type {Array<{removed: string, added: string}>} */
+        /** @type {Array<{removed: string, added: string, line: number, column: number}>} */
         let changes;
         /** @type {'line'|'char'} */
         let diffLevel;
         if (status === 'added') {
-          changes = [{ removed: '', added: newContent }];
+          changes = [{ removed: '', added: newContent, line: 1, column: 1 }];
           diffLevel = 'char';
         } else if (status === 'deleted') {
-          changes = [{ removed: oldContent, added: '' }];
+          changes = [{ removed: oldContent, added: '', line: 1, column: 1 }];
           diffLevel = 'char';
         } else {
           if (hasLongLines) {
