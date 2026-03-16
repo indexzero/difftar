@@ -32,7 +32,7 @@ import { extractTarball } from './tar.js';
 import { formatDiff } from './format.js';
 import { DiffError, isDiffError, assertDiff, sanitizeCredentials } from './errors.js';
 import { isBinaryPath, shouldPrintPatch, getBinaryExtensions } from './binary.js';
-import { computeCharChanges, computeLineChanges, computeDiff, computeTreeDiff, computeFileDiff, decodeBytes } from './diff.js';
+import { computeTokenChanges, computeLineChanges, computeDiff, computeTreeDiff, computeFileDiff, decodeBytes, diffTokens } from './diff.js';
 
 /**
  * Source configuration for fetching a tarball.
@@ -51,10 +51,10 @@ import { computeCharChanges, computeLineChanges, computeDiff, computeTreeDiff, c
  * @property {string} [dstPrefix] - Destination prefix (--diff-dst-prefix, default: 'b/')
  * @property {boolean} [text] - Treat all files as text (--diff-text)
  * @property {boolean} [structured] - Include structured per-file change data in result
- * @property {'lines'|'words'|'auto'} [diffMode] - Diff output mode: 'lines' (default, standard unified), 'words' (force word-diff on all files), 'auto' (word-diff for minified files, unified for normal files)
- * @property {number} [wordDiffContext] - Characters of context around each change in word-diff mode (default: 40)
+ * @property {'lines'|'tokens'|'auto'} [diffMode] - Diff output mode: 'lines' (default, standard unified), 'tokens' (force token-diff on all files), 'auto' (token-diff for minified files, unified for normal files)
+ * @property {number} [tokenDiffContext] - Characters of context around each change in token-diff mode and structured char-level changes (default: 40)
  * @property {number} [maxTarballSize] - Maximum tarball size in bytes (default: 20MB)
- * @property {number} [longLineThreshold] - Max line length (chars) before switching to word-diff in auto mode (default: 500)
+ * @property {number} [longLineThreshold] - Max line length (chars) before switching to token-diff in auto mode (default: 500)
  * @property {number} [minifiedMinSize] - Min file size (bytes) for the long-line heuristic to apply (default: 5000)
  */
 
@@ -260,12 +260,13 @@ export {
 
 // Re-export diff utilities for advanced usage
 export {
-  computeCharChanges,
+  computeTokenChanges,
   computeLineChanges,
   computeDiff,
   computeTreeDiff,
   computeFileDiff,
-  decodeBytes
+  decodeBytes,
+  diffTokens
 };
 
 // Re-export size limit constant

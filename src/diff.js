@@ -8,7 +8,7 @@
  * @module diff
  */
 
-import { createTwoFilesPatch, diffChars, diffLines } from 'diff';
+import { createTwoFilesPatch, diffLines, Diff } from 'diff';
 import { DiffError } from './errors.js';
 
 /**
@@ -172,28 +172,139 @@ export function hasChanges(patch) {
  * @typedef {Object} CharChange
  * @property {string} removed - Text that was removed (empty string for pure additions)
  * @property {string} added - Text that was added (empty string for pure deletions)
- * @property {number} line - 1-based line number in the old content where this change starts
- * @property {number} column - 1-based column number in the old content where this change starts
+ * @property {number} oldOffset - Character offset in the old (normalized) content where the change begins
+ * @property {number} newOffset - Character offset in the new (normalized) content where the change begins
+ * @property {number} line - 1-indexed line number in the old content where the change begins
+ * @property {number} column - 1-indexed column number in the old content where the change begins
+ * @property {string} [context] - Surrounding characters from old content (present when tokenDiffContext > 0)
  */
 
 /**
- * Compute character-level changes between two strings.
+ * Advance a line:column position through a text segment.
+ * Uses native string ops (lastIndexOf/indexOf) instead of char-by-char scan.
+ * @param {number} line - Current 1-indexed line
+ * @param {number} col - Current 1-indexed column
+ * @param {string} text - Text to advance through
+ * @returns {{line: number, col: number}}
+ */
+function advancePos(line, col, text) {
+  if (!text) return { line, col };
+  const lastNl = text.lastIndexOf('\n');
+  if (lastNl === -1) return { line, col: col + text.length };
+  let nlCount = 0, pos = 0;
+  while ((pos = text.indexOf('\n', pos)) !== -1) { nlCount++; pos++; }
+  return { line: line + nlCount, col: text.length - lastNl };
+}
+
+/**
+ * Regex that tokenizes source code into meaningful units.
  *
- * Normalizes line endings, then uses jsdiff's diffChars to find character-level
- * differences. Collapses the raw change array into paired {removed, added} objects
- * suitable for structured analysis.
+ * Quoted strings (double, single, backtick) are kept as single tokens
+ * including their delimiters, so a diff of two minified JS files will
+ * produce `removed='"../lib/trace/tracer"'` rather than `removed='.'`.
+ *
+ * Also handles: identifiers, hex/decimal numbers, whitespace runs,
+ * and individual punctuation characters as fallback.
+ *
+ * Works well for JS, JSON, CSS, HTML, and other languages that use
+ * backslash-escaping inside string literals.
+ *
+ * Known imprecision: JS regex literals containing quote characters
+ * may be mis-tokenized. The consequence is suboptimal diff granularity,
+ * not incorrect diffs.
+ *
+ * @type {RegExp}
+ */
+// Source-aware tokenizer for JS/minified code.
+// Quoted strings are atomic tokens, but the negative lookahead (?![)\]][,;]) prevents
+// false matches that span adjacent string arguments in minified webpack output
+// (e.g. "),n=r(" ) and JSON array boundaries (e.g. "],"key":" ).
+const TOKEN_RE = /"(?:(?![)\]][,;])[^"\\]|\\.)*"|'(?:(?![)\]][,;])[^'\\]|\\.)*'|`(?:(?![)\]][,;])[^`\\]|\\.)*`|[a-zA-Z_$][a-zA-Z0-9_$]*|0[xX][0-9a-fA-F]+|[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|\s+|./gs;
+
+/**
+ * Threshold for splitting long quoted strings into sub-tokens.
+ * Strings longer than this are split at comma/semicolon boundaries so the
+ * diff engine can find small changes within large values (e.g. source map
+ * VLQ mappings that are 100K+ chars).
+ */
+const LONG_STRING_THRESHOLD = 1000;
+
+/**
+ * Custom jsdiff Diff instance that tokenizes on source-code token boundaries.
+ * @type {import('diff').Diff}
+ */
+const tokenDiff = new Diff();
+tokenDiff.tokenize = function(value) {
+  const tokens = [];
+  TOKEN_RE.lastIndex = 0;
+  let m;
+  while ((m = TOKEN_RE.exec(value)) !== null) {
+    const t = m[0];
+    // Split long quoted strings at comma/semicolon boundaries so the diff
+    // engine can compare individual segments (e.g. VLQ mappings in source maps).
+    if (t.length > LONG_STRING_THRESHOLD && (t[0] === '"' || t[0] === "'" || t[0] === '`')) {
+      const quote = t[0];
+      tokens.push(quote);
+      const inner = t.slice(1, -1);
+      let chunk = '';
+      for (let i = 0; i < inner.length; i++) {
+        const ch = inner[i];
+        if (ch === ',' || ch === ';') {
+          if (chunk) tokens.push(chunk);
+          tokens.push(ch);
+          chunk = '';
+        } else {
+          chunk += ch;
+        }
+      }
+      if (chunk) tokens.push(chunk);
+      tokens.push(quote);
+    } else {
+      tokens.push(t);
+    }
+  }
+  return tokens;
+};
+
+/**
+ * Diff two strings using source-code-aware tokenization.
+ * Returns the same shape as jsdiff's diffChars/diffWords: an array of
+ * {value, added?, removed?} segments.
+ *
+ * @param {string} oldStr
+ * @param {string} newStr
+ * @returns {Array<{value: string, added?: boolean, removed?: boolean}>}
+ */
+export function diffTokens(oldStr, newStr) {
+  return tokenDiff.diff(oldStr, newStr);
+}
+
+/**
+ * Compute token-level changes between two strings.
+ *
+ * Uses source-code-aware tokenization that keeps quoted strings, identifiers,
+ * and numbers as atomic units. This produces meaningful diff pairs like
+ * `removed='"../lib/trace/tracer"'` instead of character-level fragments.
+ *
+ * Normalizes line endings, then collapses the raw change array into paired
+ * {removed, added} objects suitable for structured analysis.
+ *
+ * Each change includes positional information (offset, line, column) relative to
+ * the old content, and optionally surrounding context characters.
  *
  * @param {string} oldContent - Old content
  * @param {string} newContent - New content
+ * @param {Object} [options] - Options
+ * @param {number} [options.tokenDiffContext=0] - Characters of context to include around each change
  * @returns {CharChange[]} Array of change pairs; empty if contents are identical
  *
  * @example
  * ```js
- * const changes = computeCharChanges('const x = 1;', 'const x = 2;');
- * // [{ removed: '1', added: '2', line: 1, column: 11 }]
+ * const changes = computeTokenChanges('const x = 1;', 'const x = 2;');
+ * // [{ removed: '1', added: '2', oldOffset: 10, newOffset: 10, line: 1, column: 11 }]
  * ```
  */
-export function computeCharChanges(oldContent, newContent) {
+export function computeTokenChanges(oldContent, newContent, options = {}) {
   const oldNormalized = normalizeLineEndings(oldContent);
   const newNormalized = normalizeLineEndings(newContent);
 
@@ -201,55 +312,72 @@ export function computeCharChanges(oldContent, newContent) {
     return [];
   }
 
-  const rawChanges = diffChars(oldNormalized, newNormalized);
+  const rawChanges = diffTokens(oldNormalized, newNormalized);
+  const tokenDiffContext = options.tokenDiffContext ?? 0;
 
   /** @type {CharChange[]} */
   const result = [];
 
-  // Track position in the old content for line/column reporting
-  let line = 1;
-  let column = 1;
-
-  /**
-   * Advance line/column counters through old-content text.
-   * @param {string} text
-   */
-  function advancePosition(text) {
-    for (let c = 0; c < text.length; c++) {
-      if (text[c] === '\n') {
-        line++;
-        column = 1;
-      } else {
-        column++;
-      }
-    }
-  }
-
+  let oldOffset = 0, newOffset = 0;
+  let oldLine = 1, oldCol = 1;
+  let newLine = 1, newCol = 1;
   let i = 0;
+
   while (i < rawChanges.length) {
     const seg = rawChanges[i];
 
     if (seg.removed) {
-      const changeLine = line;
-      const changeColumn = column;
-      // Advance past the removed text in the old content
-      advancePosition(seg.value);
+      /** @type {CharChange} */
+      const entry = {
+        removed: seg.value, added: '',
+        oldOffset, newOffset, line: oldLine, column: oldCol
+      };
+      if (tokenDiffContext > 0) {
+        entry.context = oldNormalized.slice(
+          Math.max(0, oldOffset - tokenDiffContext),
+          oldOffset + seg.value.length + tokenDiffContext
+        );
+      }
+
+      const advOld = advancePos(oldLine, oldCol, seg.value);
+      oldOffset += seg.value.length;
+      oldLine = advOld.line; oldCol = advOld.col;
+
       // Check if next segment is an addition (paired change)
       const next = rawChanges[i + 1];
       if (next && next.added) {
-        result.push({ removed: seg.value, added: next.value, line: changeLine, column: changeColumn });
+        entry.added = next.value;
+        const advNew = advancePos(newLine, newCol, next.value);
+        newOffset += next.value.length;
+        newLine = advNew.line; newCol = advNew.col;
         i += 2;
       } else {
-        result.push({ removed: seg.value, added: '', line: changeLine, column: changeColumn });
         i++;
       }
+      result.push(entry);
     } else if (seg.added) {
-      // Pure addition: position is where the insertion happens in the old content
-      result.push({ removed: '', added: seg.value, line, column });
+      /** @type {CharChange} */
+      const entry = {
+        removed: '', added: seg.value,
+        oldOffset, newOffset, line: oldLine, column: oldCol
+      };
+      if (tokenDiffContext > 0) {
+        entry.context = oldNormalized.slice(
+          Math.max(0, oldOffset - tokenDiffContext),
+          oldOffset + tokenDiffContext
+        );
+      }
+      const advNew = advancePos(newLine, newCol, seg.value);
+      newOffset += seg.value.length;
+      newLine = advNew.line; newCol = advNew.col;
+      result.push(entry);
       i++;
     } else {
-      // Unchanged segment - advance position in old content
-      advancePosition(seg.value);
+      // Unchanged - advance both positions
+      const adv = advancePos(oldLine, oldCol, seg.value);
+      oldOffset += seg.value.length; newOffset += seg.value.length;
+      oldLine = adv.line; oldCol = adv.col;
+      newLine = adv.line; newCol = adv.col;
       i++;
     }
   }
@@ -262,8 +390,8 @@ export function computeCharChanges(oldContent, newContent) {
  * @typedef {Object} LineChange
  * @property {string} removed - Group of removed lines (may be empty)
  * @property {string} added - Group of added lines (may be empty)
- * @property {number} line - 1-based line number in the old content where this change starts
- * @property {number} column - 1-based column number in the old content where this change starts (always 1 for line-level changes)
+ * @property {number} oldLine - 1-indexed line number in the old content where the change begins
+ * @property {number} newLine - 1-indexed line number in the new content where the change begins
  */
 
 /**
@@ -271,7 +399,9 @@ export function computeCharChanges(oldContent, newContent) {
  *
  * Uses jsdiff's diffLines to find line-level differences. Collapses the raw
  * change array into paired {removed, added} objects, same shape as
- * computeCharChanges but at line granularity.
+ * computeTokenChanges but at line granularity.
+ *
+ * Each change includes line numbers in both old and new content.
  *
  * @param {string} oldContent - Old content
  * @param {string} newContent - New content
@@ -290,41 +420,35 @@ export function computeLineChanges(oldContent, newContent) {
   /** @type {LineChange[]} */
   const result = [];
 
-  // Track line position in the old content
-  let line = 1;
-
-  /**
-   * Count newlines in text to advance line position.
-   * @param {string} text
-   */
-  function advanceLines(text) {
-    for (let c = 0; c < text.length; c++) {
-      if (text[c] === '\n') line++;
-    }
-  }
-
+  let oldLine = 1, newLine = 1;
   let i = 0;
   while (i < rawChanges.length) {
     const seg = rawChanges[i];
 
     if (seg.removed) {
-      const changeLine = line;
-      advanceLines(seg.value);
+      /** @type {LineChange} */
+      const entry = { removed: seg.value, added: '', oldLine, newLine };
+
+      oldLine += seg.count ?? 0;
+
       // Check if next segment is an addition (paired change)
       const next = rawChanges[i + 1];
       if (next && next.added) {
-        result.push({ removed: seg.value, added: next.value, line: changeLine, column: 1 });
+        entry.added = next.value;
+        newLine += next.count ?? 0;
         i += 2;
       } else {
-        result.push({ removed: seg.value, added: '', line: changeLine, column: 1 });
         i++;
       }
+      result.push(entry);
     } else if (seg.added) {
-      result.push({ removed: '', added: seg.value, line, column: 1 });
+      result.push({ removed: '', added: seg.value, oldLine, newLine });
+      newLine += seg.count ?? 0;
       i++;
     } else {
-      // Unchanged segment - advance line position
-      advanceLines(seg.value);
+      // Unchanged segment - advance both
+      oldLine += seg.count ?? 0;
+      newLine += seg.count ?? 0;
       i++;
     }
   }

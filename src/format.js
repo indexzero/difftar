@@ -13,9 +13,8 @@
  * @module format
  */
 
-import { diffChars } from 'diff';
 import { shouldPrintPatch } from './binary.js';
-import { computeCharChanges, computeLineChanges, computeFileDiff, decodeBytes, hasChanges, normalizeLineEndings } from './diff.js';
+import { computeTokenChanges, computeLineChanges, computeFileDiff, decodeBytes, diffTokens, hasChanges, normalizeLineEndings } from './diff.js';
 
 /**
  * Return the length of the longest line in a string.
@@ -49,10 +48,10 @@ function maxLineLength(content) {
  * @property {boolean} [ignoreAllSpace] - Ignore all whitespace changes
  * @property {boolean} [ignoreSpaceChange] - Ignore changes in whitespace amount
  * @property {boolean} [structured] - Return structured per-file diff data with change pairs
- * @property {'lines'|'words'|'auto'} [diffMode] - Diff mode: 'lines' (default), 'words', or 'auto' (word-diff for long-line files)
- * @property {number} [longLineThreshold] - Line length threshold for auto word-diff (default: 500)
+ * @property {'lines'|'tokens'|'auto'} [diffMode] - Diff mode: 'lines' (default), 'tokens', or 'auto' (token-diff for long-line files)
+ * @property {number} [longLineThreshold] - Line length threshold for auto token-diff (default: 500)
  * @property {number} [minifiedMinSize] - Minimum file size for long-line heuristic (default: 5000)
- * @property {number} [wordDiffContext] - Characters of context around word-diff changes (default: 40)
+ * @property {number} [tokenDiffContext] - Characters of context around token-diff changes (default: 40)
  */
 
 /**
@@ -193,12 +192,12 @@ export function formatNameOnly(paths) {
  * @property {string} path
  * @property {'modified'|'added'|'deleted'|'unchanged'} status
  * @property {boolean} isBinary
- * @property {Array<{removed: string, added: string, line: number, column: number}>} changes
- * @property {'line'|'char'} [diffLevel]
+ * @property {Array<import('./diff.js').CharChange | import('./diff.js').LineChange>} changes
+ * @property {'line'|'token'} [diffLevel]
  */
 
 /**
- * Format a word-diff style text output for a single file.
+ * Format a token-diff style text output for a single file.
  *
  * Uses jsdiff's diffChars to find differences, then renders them
  * as inline [-removed-]{+added+} markers with surrounding context.
@@ -207,14 +206,14 @@ export function formatNameOnly(paths) {
  * @param {string} oldContent - Old file content
  * @param {string} newContent - New file content
  * @param {FormatOptions} [options] - Format options
- * @returns {string} Word-diff formatted text
+ * @returns {string} Token-diff formatted text
  */
-function formatWordDiffText(path, oldContent, newContent, options = {}) {
+function formatTokenDiffText(path, oldContent, newContent, options = {}) {
   const {
     srcPrefix = 'a/',
     dstPrefix = 'b/',
     noPrefix = false,
-    wordDiffContext = 40
+    tokenDiffContext = 40
   } = options;
 
   const srcPfx = noPrefix ? '' : srcPrefix;
@@ -243,7 +242,7 @@ function formatWordDiffText(path, oldContent, newContent, options = {}) {
     return '';
   }
 
-  const rawChanges = diffChars(oldNormalized, newNormalized);
+  const rawChanges = diffTokens(oldNormalized, newNormalized);
 
   // Build segments: each is either an unchanged text block or an inline change marker
   /** @type {Array<{type: 'unchanged'|'change', text: string}>} */
@@ -281,16 +280,16 @@ function formatWordDiffText(path, oldContent, newContent, options = {}) {
       const hasNextChange = j < segments.length - 1 && segments[j + 1].type === 'change';
       const text = seg.text;
 
-      if (text.length <= wordDiffContext * 2) {
+      if (text.length <= tokenDiffContext * 2) {
         outputParts.push(text);
       } else if (hasPrevChange && hasNextChange) {
-        outputParts.push(text.slice(0, wordDiffContext) + '...' + text.slice(-wordDiffContext));
+        outputParts.push(text.slice(0, tokenDiffContext) + '...' + text.slice(-tokenDiffContext));
       } else if (hasPrevChange) {
-        outputParts.push(text.slice(0, wordDiffContext) + '...');
+        outputParts.push(text.slice(0, tokenDiffContext) + '...');
       } else if (hasNextChange) {
-        outputParts.push('...' + text.slice(-wordDiffContext));
+        outputParts.push('...' + text.slice(-tokenDiffContext));
       } else {
-        outputParts.push(text.slice(0, wordDiffContext) + '...');
+        outputParts.push(text.slice(0, tokenDiffContext) + '...');
       }
     }
   }
@@ -398,14 +397,14 @@ export function formatDiff(leftTree, rightTree, options = {}) {
     // Track changed path
     changedPaths.push(path);
 
-    // Decode content once (needed by structured, word-diff, and auto-mode)
+    // Decode content once (needed by structured, token-diff, and auto-mode)
     const oldContent = !isBinary && left ? decodeBytes(left) : '';
     const newContent = !isBinary && right ? decodeBytes(right) : '';
 
     // Long-line heuristic (shared by structured + auto diff mode).
     // Detects files where any single line exceeds longLineThreshold chars.
     // These produce bloated unified diffs (entire line as +/- for a tiny change),
-    // so word-diff is more appropriate. Covers truly minified single-line bundles
+    // so token-diff is more appropriate. Covers truly minified single-line bundles
     // AND semi-structured files with very long lines (e.g. HTML with inlined RSC).
     const hasLongLines = !isBinary && status === 'modified' &&
       (maxLineLength(oldContent) > longLineThreshold || maxLineLength(newContent) > longLineThreshold) &&
@@ -416,20 +415,19 @@ export function formatDiff(leftTree, rightTree, options = {}) {
       if (isBinary) {
         files.push({ path, status, isBinary: true, changes: [] });
       } else {
-        /** @type {Array<{removed: string, added: string, line: number, column: number}>} */
         let changes;
-        /** @type {'line'|'char'} */
+        /** @type {'line'|'token'} */
         let diffLevel;
         if (status === 'added') {
-          changes = [{ removed: '', added: newContent, line: 1, column: 1 }];
-          diffLevel = 'char';
+          changes = [{ removed: '', added: newContent, oldOffset: 0, newOffset: 0, line: 1, column: 1 }];
+          diffLevel = 'token';
         } else if (status === 'deleted') {
-          changes = [{ removed: oldContent, added: '', line: 1, column: 1 }];
-          diffLevel = 'char';
+          changes = [{ removed: oldContent, added: '', oldOffset: 0, newOffset: 0, line: 1, column: 1 }];
+          diffLevel = 'token';
         } else {
           if (hasLongLines) {
-            changes = computeCharChanges(oldContent, newContent);
-            diffLevel = 'char';
+            changes = computeTokenChanges(oldContent, newContent, { tokenDiffContext: options.tokenDiffContext });
+            diffLevel = 'token';
           } else {
             changes = computeLineChanges(oldContent, newContent);
             diffLevel = 'line';
@@ -450,10 +448,10 @@ export function formatDiff(leftTree, rightTree, options = {}) {
       continue;
     }
 
-    const useWordDiff = diffMode === 'words' || (diffMode === 'auto' && hasLongLines);
+    const useTokenDiff = diffMode === 'tokens' || (diffMode === 'auto' && hasLongLines);
 
-    if (useWordDiff) {
-      const out = formatWordDiffText(path, oldContent, newContent, options);
+    if (useTokenDiff) {
+      const out = formatTokenDiffText(path, oldContent, newContent, options);
       if (out) outputParts.push(out);
     } else {
       // Standard unified diff

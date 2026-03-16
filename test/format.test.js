@@ -245,7 +245,7 @@ describe('format module', () => {
       assert.ok(file.changes[0].added.includes('const x = 2;'));
     });
 
-    it('should use char-level changes for minified files', () => {
+    it('should use token-level changes for minified files', () => {
       // Create content that triggers the minified heuristic:
       // few lines (<=5) and large size (>5000 bytes)
       const prefix = 'var a=' + 'x'.repeat(5000) + ';';
@@ -259,7 +259,7 @@ describe('format module', () => {
       const result = formatDiff(left, right, { structured: true });
 
       const file = result.files[0];
-      assert.strictEqual(file.diffLevel, 'char');
+      assert.strictEqual(file.diffLevel, 'token');
       assert.ok(file.changes.length > 0);
       assert.strictEqual(file.changes[0].removed, '1');
       assert.strictEqual(file.changes[0].added, '2');
@@ -342,7 +342,7 @@ describe('format module', () => {
   });
 
   describe('formatDiff with diffMode option', () => {
-    it('should produce word-diff output with inline markers', () => {
+    it('should produce token-diff output with inline markers', () => {
       const left = new Map([
         ['file.js', new TextEncoder().encode('const x = 1;')]
       ]);
@@ -350,7 +350,7 @@ describe('format module', () => {
         ['file.js', new TextEncoder().encode('const x = 2;')]
       ]);
 
-      const result = formatDiff(left, right, { diffMode: 'words' });
+      const result = formatDiff(left, right, { diffMode: 'tokens' });
 
       assert.ok(result.output.includes('[-1-]'));
       assert.ok(result.output.includes('{+2+}'));
@@ -364,7 +364,7 @@ describe('format module', () => {
         ['new.js', new TextEncoder().encode('new content')]
       ]);
 
-      const result = formatDiff(left, right, { diffMode: 'words' });
+      const result = formatDiff(left, right, { diffMode: 'tokens' });
 
       assert.ok(result.output.includes('{+new content+}'));
     });
@@ -375,22 +375,23 @@ describe('format module', () => {
       ]);
       const right = new Map();
 
-      const result = formatDiff(left, right, { diffMode: 'words' });
+      const result = formatDiff(left, right, { diffMode: 'tokens' });
 
       assert.ok(result.output.includes('[-old content-]'));
     });
 
     it('should truncate unchanged context with ...', () => {
-      const longPrefix = 'a'.repeat(100);
-      const longSuffix = 'b'.repeat(100);
+      // Use space-separated tokens so the tokenizer produces many small unchanged segments
+      const longPrefix = Array.from({ length: 50 }, (_, i) => `var${i}`).join(' = 0; ') + ' = 0; ';
+      const longSuffix = Array.from({ length: 50 }, (_, i) => `end${i}`).join(' = 0; ') + ' = 0; ';
       const left = new Map([
-        ['file.js', new TextEncoder().encode(longPrefix + 'OLD' + longSuffix)]
+        ['file.js', new TextEncoder().encode(longPrefix + 'var OLD = 1;' + longSuffix)]
       ]);
       const right = new Map([
-        ['file.js', new TextEncoder().encode(longPrefix + 'NEW' + longSuffix)]
+        ['file.js', new TextEncoder().encode(longPrefix + 'var NEW = 1;' + longSuffix)]
       ]);
 
-      const result = formatDiff(left, right, { diffMode: 'words', wordDiffContext: 10 });
+      const result = formatDiff(left, right, { diffMode: 'tokens', tokenDiffContext: 10 });
 
       assert.ok(result.output.includes('...'));
       assert.ok(result.output.includes('[-OLD-]'));

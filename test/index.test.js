@@ -17,7 +17,7 @@ import {
   isBinaryPath,
   shouldPrintPatch,
   getBinaryExtensions,
-  computeCharChanges,
+  computeTokenChanges,
   computeLineChanges,
   computeDiff,
   computeTreeDiff,
@@ -81,7 +81,7 @@ describe('index module', () => {
     });
 
     it('should export diff utilities', () => {
-      assert.strictEqual(typeof computeCharChanges, 'function');
+      assert.strictEqual(typeof computeTokenChanges, 'function');
       assert.strictEqual(typeof computeLineChanges, 'function');
       assert.strictEqual(typeof computeDiff, 'function');
       assert.strictEqual(typeof computeTreeDiff, 'function');
@@ -293,8 +293,8 @@ describe('index module', () => {
       assert.ok(patch.includes('+new'));
     });
 
-    it('computeCharChanges should return change pairs', () => {
-      const changes = computeCharChanges('const x = 1;', 'const x = 2;');
+    it('computeTokenChanges should return change pairs', () => {
+      const changes = computeTokenChanges('const x = 1;', 'const x = 2;');
       assert.ok(changes.length > 0);
       assert.strictEqual(changes[0].removed, '1');
       assert.strictEqual(changes[0].added, '2');
