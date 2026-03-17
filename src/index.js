@@ -51,7 +51,7 @@ import { computeTokenChanges, computeLineChanges, computeDiff, computeTreeDiff, 
  * @property {string} [dstPrefix] - Destination prefix (--diff-dst-prefix, default: 'b/')
  * @property {boolean} [text] - Treat all files as text (--diff-text)
  * @property {boolean} [structured] - Include structured per-file change data in result
- * @property {'lines'|'tokens'|'auto'} [diffMode] - Diff output mode: 'lines' (default, standard unified), 'tokens' (force token-diff on all files), 'auto' (token-diff for minified files, unified for normal files)
+ * @property {'lines'|'tokens'|'auto'} [diffMode] - Diff output mode: 'lines' (standard unified), 'tokens' (force token-diff on all files), 'auto' (default — token-diff for minified files, unified for normal files)
  * @property {number} [tokenDiffContext] - Characters of context around each change in token-diff mode and structured char-level changes (default: 40)
  * @property {number} [maxTarballSize] - Maximum tarball size in bytes (default: 20MB)
  * @property {number} [longLineThreshold] - Max line length (chars) before switching to token-diff in auto mode (default: 500)
@@ -152,7 +152,7 @@ export async function diff(left, right, options = {}) {
   );
 
   // Thread maxTarballSize from options to source configs
-  if (options.maxTarballSize) {
+  if (options.maxTarballSize !== undefined) {
     left = { ...left, maxSize: options.maxTarballSize };
     right = { ...right, maxSize: options.maxTarballSize };
   }
@@ -203,7 +203,7 @@ export async function diffWithStats(left, right, options = {}) {
   );
 
   // Thread maxTarballSize from options to source configs
-  if (options.maxTarballSize) {
+  if (options.maxTarballSize !== undefined) {
     left = { ...left, maxSize: options.maxTarballSize };
     right = { ...right, maxSize: options.maxTarballSize };
   }
@@ -259,6 +259,8 @@ export {
 };
 
 // Re-export diff utilities for advanced usage
+// @deprecated Import from 'difftar/advanced' instead — these re-exports
+// will be removed in the next major version.
 export {
   computeTokenChanges,
   computeLineChanges,

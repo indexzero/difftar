@@ -342,7 +342,7 @@ describe('format module', () => {
   });
 
   describe('formatDiff with diffMode option', () => {
-    it('should produce token-diff output with inline markers', () => {
+    it('should produce token-diff output with inline markers and diff header', () => {
       const left = new Map([
         ['file.js', new TextEncoder().encode('const x = 1;')]
       ]);
@@ -352,13 +352,14 @@ describe('format module', () => {
 
       const result = formatDiff(left, right, { diffMode: 'tokens' });
 
+      assert.ok(result.output.includes('diff --git a/file.js b/file.js'));
       assert.ok(result.output.includes('[-1-]'));
       assert.ok(result.output.includes('{+2+}'));
       assert.ok(result.output.includes('--- a/file.js'));
       assert.ok(result.output.includes('+++ b/file.js'));
     });
 
-    it('should show full content as added marker for new files', () => {
+    it('should show full content as added marker for new files with diff header', () => {
       const left = new Map();
       const right = new Map([
         ['new.js', new TextEncoder().encode('new content')]
@@ -366,10 +367,12 @@ describe('format module', () => {
 
       const result = formatDiff(left, right, { diffMode: 'tokens' });
 
+      assert.ok(result.output.includes('diff --git a/new.js b/new.js'));
+      assert.ok(result.output.includes('new file mode 100644'));
       assert.ok(result.output.includes('{+new content+}'));
     });
 
-    it('should show full content as deleted marker for removed files', () => {
+    it('should show full content as deleted marker for removed files with diff header', () => {
       const left = new Map([
         ['old.js', new TextEncoder().encode('old content')]
       ]);
@@ -377,6 +380,8 @@ describe('format module', () => {
 
       const result = formatDiff(left, right, { diffMode: 'tokens' });
 
+      assert.ok(result.output.includes('diff --git a/old.js b/old.js'));
+      assert.ok(result.output.includes('deleted file mode 100644'));
       assert.ok(result.output.includes('[-old content-]'));
     });
 
@@ -449,6 +454,18 @@ describe('format module', () => {
     it('should return null when both undefined', () => {
       const result = formatFileDiff('file.js', undefined, undefined);
       assert.strictEqual(result, null);
+    });
+
+    it('should produce token-diff output for minified files in auto mode', () => {
+      const prefix = 'var a=' + 'x'.repeat(5000) + ';';
+      const left = new TextEncoder().encode(prefix + 'var b=1;');
+      const right = new TextEncoder().encode(prefix + 'var b=2;');
+
+      const result = formatFileDiff('bundle.min.js', left, right);
+
+      assert.ok(result.includes('diff --git'));
+      assert.ok(result.includes('[-1-]'));
+      assert.ok(result.includes('{+2+}'));
     });
   });
 });

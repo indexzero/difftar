@@ -590,10 +590,11 @@ describe('Integration: output matches npm diff', () => {
       npmDiffOutput = error.stdout || '';
     }
 
-    // Get our output
+    // Get our output — force lines mode to match npm diff's unified format
     const ourOutput = await diff(
       { transport: 'url', source: 'https://registry.npmjs.org/is-number/-/is-number-6.0.0.tgz' },
-      { transport: 'url', source: 'https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz' }
+      { transport: 'url', source: 'https://registry.npmjs.org/is-number/-/is-number-7.0.0.tgz' },
+      { diffMode: 'lines' }
     );
 
     // Both outputs should have the same structure

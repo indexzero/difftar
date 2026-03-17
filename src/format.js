@@ -14,7 +14,7 @@
  */
 
 import { shouldPrintPatch } from './binary.js';
-import { computeTokenChanges, computeLineChanges, computeFileDiff, decodeBytes, diffTokens, hasChanges, normalizeLineEndings } from './diff.js';
+import { areIdentical, computeTokenChanges, computeLineChanges, computeDiff, decodeBytes, diffTokens, hasChanges, normalizeLineEndings } from './diff.js';
 
 /**
  * Return the length of the longest line in a string.
@@ -48,7 +48,7 @@ function maxLineLength(content) {
  * @property {boolean} [ignoreAllSpace] - Ignore all whitespace changes
  * @property {boolean} [ignoreSpaceChange] - Ignore changes in whitespace amount
  * @property {boolean} [structured] - Return structured per-file diff data with change pairs
- * @property {'lines'|'tokens'|'auto'} [diffMode] - Diff mode: 'lines' (default), 'tokens', or 'auto' (token-diff for long-line files)
+ * @property {'lines'|'tokens'|'auto'} [diffMode] - Diff mode: 'lines', 'tokens', or 'auto' (default: 'auto' — token-diff for long-line files, unified for normal files)
  * @property {number} [longLineThreshold] - Line length threshold for auto token-diff (default: 500)
  * @property {number} [minifiedMinSize] - Minimum file size for long-line heuristic (default: 5000)
  * @property {number} [tokenDiffContext] - Characters of context around token-diff changes (default: 40)
@@ -192,23 +192,52 @@ export function formatNameOnly(paths) {
  * @property {string} path
  * @property {'modified'|'added'|'deleted'|'unchanged'} status
  * @property {boolean} isBinary
- * @property {Array<import('./diff.js').CharChange | import('./diff.js').LineChange>} changes
+ * @property {Array<import('./diff.js').TokenChange | import('./diff.js').LineChange>} changes
  * @property {'line'|'token'} [diffLevel]
  */
 
 /**
+ * Build the git-style header lines for a file diff.
+ *
+ * @param {string} path - File path
+ * @param {'modified' | 'added' | 'deleted'} status - Change type
+ * @param {string} srcPfx - Source prefix
+ * @param {string} dstPfx - Destination prefix
+ * @returns {string[]} Header lines
+ */
+function buildDiffHeader(path, status, srcPfx, dstPfx) {
+  const lines = [];
+  lines.push(`diff --git ${srcPfx}${path} ${dstPfx}${path}`);
+  switch (status) {
+    case 'added':
+      lines.push('new file mode 100644');
+      lines.push('index 0000000..0000000');
+      break;
+    case 'deleted':
+      lines.push('deleted file mode 100644');
+      lines.push('index 0000000..0000000');
+      break;
+    default:
+      lines.push('index 0000000..0000000 100644');
+      break;
+  }
+  return lines;
+}
+
+/**
  * Format a token-diff style text output for a single file.
  *
- * Uses jsdiff's diffChars to find differences, then renders them
+ * Uses source-code-aware tokenization to find differences, then renders them
  * as inline [-removed-]{+added+} markers with surrounding context.
  *
  * @param {string} path - File path
  * @param {string} oldContent - Old file content
  * @param {string} newContent - New file content
+ * @param {'modified' | 'added' | 'deleted'} status - Change type
  * @param {FormatOptions} [options] - Format options
- * @returns {string} Token-diff formatted text
+ * @returns {string} Token-diff formatted text with diff --git header
  */
-function formatTokenDiffText(path, oldContent, newContent, options = {}) {
+function formatTokenDiffText(path, oldContent, newContent, status, options = {}) {
   const {
     srcPrefix = 'a/',
     dstPrefix = 'b/',
@@ -219,7 +248,7 @@ function formatTokenDiffText(path, oldContent, newContent, options = {}) {
   const srcPfx = noPrefix ? '' : srcPrefix;
   const dstPfx = noPrefix ? '' : dstPrefix;
 
-  const lines = [];
+  const lines = buildDiffHeader(path, status, srcPfx, dstPfx);
   lines.push(`--- ${oldContent === '' ? '/dev/null' : `${srcPfx}${path}`}`);
   lines.push(`+++ ${newContent === '' ? '/dev/null' : `${dstPfx}${path}`}`);
 
@@ -299,6 +328,20 @@ function formatTokenDiffText(path, oldContent, newContent, options = {}) {
 }
 
 /**
+ * Detect whether a file should use token-diff based on long-line heuristic.
+ *
+ * @param {string} oldContent - Old file content
+ * @param {string} newContent - New file content
+ * @param {number} longLineThreshold - Max line length before switching to token-diff
+ * @param {number} minifiedMinSize - Min file size for the heuristic to apply
+ * @returns {boolean}
+ */
+function detectLongLines(oldContent, newContent, longLineThreshold, minifiedMinSize) {
+  return (maxLineLength(oldContent) > longLineThreshold || maxLineLength(newContent) > longLineThreshold) &&
+    (oldContent.length > minifiedMinSize || newContent.length > minifiedMinSize);
+}
+
+/**
  * Format a complete diff between two file trees.
  *
  * This is the main formatting function that processes all files
@@ -327,10 +370,16 @@ export function formatDiff(leftTree, rightTree, options = {}) {
     nameOnly = false,
     text = false,
     structured = false,
-    diffMode = 'lines',
+    diffMode = 'auto',
     longLineThreshold = 500,
-    minifiedMinSize = 5000
+    minifiedMinSize = 5000,
+    srcPrefix = 'a/',
+    dstPrefix = 'b/',
+    noPrefix = false
   } = options;
+
+  const srcPfx = noPrefix ? '' : srcPrefix;
+  const dstPfx = noPrefix ? '' : dstPrefix;
 
   // Collect all unique paths
   const allPaths = new Set([...leftTree.keys(), ...rightTree.keys()]);
@@ -375,40 +424,25 @@ export function formatDiff(leftTree, rightTree, options = {}) {
 
     // For modified files, check if they're actually different
     if (status === 'modified' && left && right) {
-      // Quick check: same length and content?
-      if (left.length === right.length) {
-        let identical = true;
-        for (let i = 0; i < left.length; i++) {
-          if (left[i] !== right[i]) {
-            identical = false;
-            break;
-          }
+      if (areIdentical(left, right)) {
+        status = 'unchanged';
+        if (structured) {
+          files.push({ path, status: 'unchanged', isBinary: false, changes: [] });
         }
-        if (identical) {
-          status = 'unchanged';
-          if (structured) {
-            files.push({ path, status: 'unchanged', isBinary: false, changes: [] });
-          }
-          continue; // Skip unchanged files in output
-        }
+        continue; // Skip unchanged files in output
       }
     }
 
     // Track changed path
     changedPaths.push(path);
 
-    // Decode content once (needed by structured, token-diff, and auto-mode)
+    // Decode content once — all subsequent operations use these strings
     const oldContent = !isBinary && left ? decodeBytes(left) : '';
     const newContent = !isBinary && right ? decodeBytes(right) : '';
 
     // Long-line heuristic (shared by structured + auto diff mode).
-    // Detects files where any single line exceeds longLineThreshold chars.
-    // These produce bloated unified diffs (entire line as +/- for a tiny change),
-    // so token-diff is more appropriate. Covers truly minified single-line bundles
-    // AND semi-structured files with very long lines (e.g. HTML with inlined RSC).
     const hasLongLines = !isBinary && status === 'modified' &&
-      (maxLineLength(oldContent) > longLineThreshold || maxLineLength(newContent) > longLineThreshold) &&
-      (oldContent.length > minifiedMinSize || newContent.length > minifiedMinSize);
+      detectLongLines(oldContent, newContent, longLineThreshold, minifiedMinSize);
 
     // Build structured entry if requested
     if (structured) {
@@ -451,25 +485,18 @@ export function formatDiff(leftTree, rightTree, options = {}) {
     const useTokenDiff = diffMode === 'tokens' || (diffMode === 'auto' && hasLongLines);
 
     if (useTokenDiff) {
-      const out = formatTokenDiffText(path, oldContent, newContent, options);
+      const out = formatTokenDiffText(path, oldContent, newContent, status, options);
       if (out) outputParts.push(out);
     } else {
-      // Standard unified diff
-      const fileDiff = computeFileDiff(path, left, right, options);
+      // Standard unified diff — use already-decoded content directly
+      const oldPath = status === 'added' ? '/dev/null' : `${srcPfx}${path}`;
+      const newPath = status === 'deleted' ? '/dev/null' : `${dstPfx}${path}`;
+      const patch = computeDiff(oldPath, newPath, oldContent, newContent, options);
 
-      if (fileDiff.patch && hasChanges(fileDiff.patch)) {
-        outputParts.push(formatTextDiff(path, fileDiff.patch, status, options));
+      if (hasChanges(patch)) {
+        outputParts.push(formatTextDiff(path, patch, status, options));
       } else if (status === 'added' || status === 'deleted') {
-        // For empty added/deleted files, still show header
-        const emptyPatch = computeFileDiff(
-          path,
-          status === 'deleted' ? left : undefined,
-          status === 'added' ? right : undefined,
-          options
-        );
-        if (emptyPatch.patch) {
-          outputParts.push(formatTextDiff(path, emptyPatch.patch, status, options));
-        }
+        outputParts.push(formatTextDiff(path, patch, status, options));
       }
     }
   }
@@ -501,6 +528,7 @@ export function formatDiff(leftTree, rightTree, options = {}) {
  * Format a single file's diff.
  *
  * Useful for streaming output or processing files individually.
+ * Supports both unified diff and token-diff modes via options.
  *
  * @param {string} path - File path
  * @param {Uint8Array | undefined} left - Old content (undefined if added)
@@ -509,25 +537,20 @@ export function formatDiff(leftTree, rightTree, options = {}) {
  * @returns {string | null} Formatted diff, or null if unchanged
  */
 export function formatFileDiff(path, left, right, options = {}) {
-  const { text = false } = options;
+  const {
+    text = false,
+    diffMode = 'auto',
+    longLineThreshold = 500,
+    minifiedMinSize = 5000
+  } = options;
 
   // Determine status
   /** @type {'modified' | 'added' | 'deleted'} */
   let status;
 
   if (left && right) {
-    // Check if identical
-    if (left.length === right.length) {
-      let identical = true;
-      for (let i = 0; i < left.length; i++) {
-        if (left[i] !== right[i]) {
-          identical = false;
-          break;
-        }
-      }
-      if (identical) {
-        return null;
-      }
+    if (areIdentical(left, right)) {
+      return null;
     }
     status = 'modified';
   } else if (right) {
@@ -545,16 +568,38 @@ export function formatFileDiff(path, left, right, options = {}) {
     return formatBinaryHeader(path, status, options);
   }
 
-  // Compute diff
-  const fileDiff = computeFileDiff(path, left, right, options);
+  // Decode content once
+  const oldContent = left ? decodeBytes(left) : '';
+  const newContent = right ? decodeBytes(right) : '';
 
-  if (!fileDiff.patch || !hasChanges(fileDiff.patch)) {
-    // For added/deleted, we should still have a patch
+  // Check if token-diff should be used
+  const hasLongLines = status === 'modified' &&
+    detectLongLines(oldContent, newContent, longLineThreshold, minifiedMinSize);
+  const useTokenDiff = diffMode === 'tokens' || (diffMode === 'auto' && hasLongLines);
+
+  if (useTokenDiff) {
+    const out = formatTokenDiffText(path, oldContent, newContent, status, options);
+    return out || null;
+  }
+
+  // Standard unified diff — use already-decoded content
+  const {
+    srcPrefix = 'a/',
+    dstPrefix = 'b/',
+    noPrefix = false
+  } = options;
+  const srcPfx = noPrefix ? '' : srcPrefix;
+  const dstPfx = noPrefix ? '' : dstPrefix;
+  const oldPath = status === 'added' ? '/dev/null' : `${srcPfx}${path}`;
+  const newPath = status === 'deleted' ? '/dev/null' : `${dstPfx}${path}`;
+  const patch = computeDiff(oldPath, newPath, oldContent, newContent, options);
+
+  if (!hasChanges(patch)) {
     if (status === 'added' || status === 'deleted') {
-      return formatTextDiff(path, fileDiff.patch || '', status, options);
+      return formatTextDiff(path, patch, status, options);
     }
     return null;
   }
 
-  return formatTextDiff(path, fileDiff.patch, status, options);
+  return formatTextDiff(path, patch, status, options);
 }

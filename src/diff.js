@@ -63,6 +63,7 @@ export function decodeBytes(bytes) {
  * @returns {string} Text with LF line endings
  */
 export function normalizeLineEndings(text) {
+  if (!text.includes('\r')) return text;
   return text.replace(/\r\n?/g, '\n');
 }
 
@@ -169,7 +170,7 @@ export function hasChanges(patch) {
 
 /**
  * A single character-level change pair.
- * @typedef {Object} CharChange
+ * @typedef {Object} TokenChange
  * @property {string} removed - Text that was removed (empty string for pure additions)
  * @property {string} added - Text that was added (empty string for pure deletions)
  * @property {number} oldOffset - Character offset in the old (normalized) content where the change begins
@@ -246,18 +247,16 @@ tokenDiff.tokenize = function(value) {
       const quote = t[0];
       tokens.push(quote);
       const inner = t.slice(1, -1);
-      let chunk = '';
+      let start = 0;
       for (let i = 0; i < inner.length; i++) {
         const ch = inner[i];
         if (ch === ',' || ch === ';') {
-          if (chunk) tokens.push(chunk);
+          if (i > start) tokens.push(inner.slice(start, i));
           tokens.push(ch);
-          chunk = '';
-        } else {
-          chunk += ch;
+          start = i + 1;
         }
       }
-      if (chunk) tokens.push(chunk);
+      if (start < inner.length) tokens.push(inner.slice(start));
       tokens.push(quote);
     } else {
       tokens.push(t);
@@ -296,7 +295,7 @@ export function diffTokens(oldStr, newStr) {
  * @param {string} newContent - New content
  * @param {Object} [options] - Options
  * @param {number} [options.tokenDiffContext=0] - Characters of context to include around each change
- * @returns {CharChange[]} Array of change pairs; empty if contents are identical
+ * @returns {TokenChange[]} Array of change pairs; empty if contents are identical
  *
  * @example
  * ```js
@@ -315,19 +314,18 @@ export function computeTokenChanges(oldContent, newContent, options = {}) {
   const rawChanges = diffTokens(oldNormalized, newNormalized);
   const tokenDiffContext = options.tokenDiffContext ?? 0;
 
-  /** @type {CharChange[]} */
+  /** @type {TokenChange[]} */
   const result = [];
 
   let oldOffset = 0, newOffset = 0;
   let oldLine = 1, oldCol = 1;
-  let newLine = 1, newCol = 1;
   let i = 0;
 
   while (i < rawChanges.length) {
     const seg = rawChanges[i];
 
     if (seg.removed) {
-      /** @type {CharChange} */
+      /** @type {TokenChange} */
       const entry = {
         removed: seg.value, added: '',
         oldOffset, newOffset, line: oldLine, column: oldCol
@@ -347,16 +345,14 @@ export function computeTokenChanges(oldContent, newContent, options = {}) {
       const next = rawChanges[i + 1];
       if (next && next.added) {
         entry.added = next.value;
-        const advNew = advancePos(newLine, newCol, next.value);
         newOffset += next.value.length;
-        newLine = advNew.line; newCol = advNew.col;
         i += 2;
       } else {
         i++;
       }
       result.push(entry);
     } else if (seg.added) {
-      /** @type {CharChange} */
+      /** @type {TokenChange} */
       const entry = {
         removed: '', added: seg.value,
         oldOffset, newOffset, line: oldLine, column: oldCol
@@ -367,9 +363,7 @@ export function computeTokenChanges(oldContent, newContent, options = {}) {
           oldOffset + tokenDiffContext
         );
       }
-      const advNew = advancePos(newLine, newCol, seg.value);
       newOffset += seg.value.length;
-      newLine = advNew.line; newCol = advNew.col;
       result.push(entry);
       i++;
     } else {
@@ -377,7 +371,6 @@ export function computeTokenChanges(oldContent, newContent, options = {}) {
       const adv = advancePos(oldLine, oldCol, seg.value);
       oldOffset += seg.value.length; newOffset += seg.value.length;
       oldLine = adv.line; oldCol = adv.col;
-      newLine = adv.line; newCol = adv.col;
       i++;
     }
   }
