@@ -11,6 +11,10 @@
       "types": "./dist/index.d.ts",
       "default": "./src/index.js"
     },
+    "./advanced": {
+      "types": "./dist/advanced.d.ts",
+      "default": "./src/advanced.js"
+    },
     "./errors": {
       "types": "./dist/errors.d.ts",
       "default": "./src/errors.js"

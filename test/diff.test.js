@@ -8,7 +8,7 @@ import {
   decodeBytes,
   normalizeLineEndings,
   areIdentical,
-  computeCharChanges,
+  computeTokenChanges,
   computeLineChanges,
   computeDiff,
   hasChanges,
@@ -213,9 +213,9 @@ describe('diff module', () => {
     });
   });
 
-  describe('computeCharChanges', () => {
+  describe('computeTokenChanges', () => {
     it('should detect simple substitution', () => {
-      const changes = computeCharChanges('const x = 1;', 'const x = 2;');
+      const changes = computeTokenChanges('const x = 1;', 'const x = 2;');
       assert.strictEqual(changes.length, 1);
       assert.strictEqual(changes[0].removed, '1');
       assert.strictEqual(changes[0].added, '2');
@@ -224,7 +224,7 @@ describe('diff module', () => {
     });
 
     it('should detect multiple changes', () => {
-      const changes = computeCharChanges('foo bar baz', 'FOO bar BAZ');
+      const changes = computeTokenChanges('foo bar baz', 'FOO bar BAZ');
       assert.ok(changes.length >= 2);
       // First change: foo -> FOO
       assert.strictEqual(changes[0].removed, 'foo');
@@ -236,12 +236,12 @@ describe('diff module', () => {
     });
 
     it('should return empty array for identical content', () => {
-      const changes = computeCharChanges('same content', 'same content');
+      const changes = computeTokenChanges('same content', 'same content');
       assert.deepStrictEqual(changes, []);
     });
 
     it('should handle pure addition', () => {
-      const changes = computeCharChanges('', 'new text');
+      const changes = computeTokenChanges('', 'new text');
       assert.strictEqual(changes.length, 1);
       assert.strictEqual(changes[0].removed, '');
       assert.strictEqual(changes[0].added, 'new text');
@@ -250,7 +250,7 @@ describe('diff module', () => {
     });
 
     it('should handle pure deletion', () => {
-      const changes = computeCharChanges('old text', '');
+      const changes = computeTokenChanges('old text', '');
       assert.strictEqual(changes.length, 1);
       assert.strictEqual(changes[0].removed, 'old text');
       assert.strictEqual(changes[0].added, '');
@@ -263,7 +263,7 @@ describe('diff module', () => {
       const suffix = 'var c=function(){return"goodbye"};';
       const old = prefix + 'var b=1;' + suffix;
       const neo = prefix + 'var b=2;' + suffix;
-      const changes = computeCharChanges(old, neo);
+      const changes = computeTokenChanges(old, neo);
       assert.strictEqual(changes.length, 1);
       assert.strictEqual(changes[0].removed, '1');
       assert.strictEqual(changes[0].added, '2');
@@ -272,14 +272,14 @@ describe('diff module', () => {
     });
 
     it('should normalize CRLF before diffing', () => {
-      const changes = computeCharChanges('line1\r\nline2', 'line1\nline2');
+      const changes = computeTokenChanges('line1\r\nline2', 'line1\nline2');
       assert.deepStrictEqual(changes, []);
     });
 
     it('should report correct line and column for multiline content', () => {
       const old = 'aaa\nbbb\nccc';
       const neo = 'aaa\nBBB\nccc';
-      const changes = computeCharChanges(old, neo);
+      const changes = computeTokenChanges(old, neo);
       assert.strictEqual(changes.length, 1);
       assert.strictEqual(changes[0].removed, 'bbb');
       assert.strictEqual(changes[0].added, 'BBB');
@@ -290,7 +290,7 @@ describe('diff module', () => {
     it('should report correct column for mid-line change on later lines', () => {
       const old = 'first\nsecond = 1;';
       const neo = 'first\nsecond = 2;';
-      const changes = computeCharChanges(old, neo);
+      const changes = computeTokenChanges(old, neo);
       assert.strictEqual(changes.length, 1);
       assert.strictEqual(changes[0].line, 2);
       assert.strictEqual(changes[0].column, 10);
@@ -303,8 +303,8 @@ describe('diff module', () => {
       assert.strictEqual(changes.length, 1);
       assert.ok(changes[0].removed.includes('line2'));
       assert.ok(changes[0].added.includes('changed'));
-      assert.strictEqual(changes[0].line, 2);
-      assert.strictEqual(changes[0].column, 1);
+      assert.strictEqual(changes[0].oldLine, 2);
+      assert.strictEqual(changes[0].newLine, 2);
     });
 
     it('should return empty array for identical content', () => {
