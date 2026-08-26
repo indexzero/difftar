@@ -276,9 +276,14 @@ describe('format module', () => {
       assert.strictEqual(result.files.length, 1);
       const file = result.files[0];
       assert.strictEqual(file.status, 'added');
-      assert.strictEqual(file.changes.length, 1);
-      assert.strictEqual(file.changes[0].removed, '');
-      assert.strictEqual(file.changes[0].added, 'new content');
+      assert.deepStrictEqual(file.changes, []);
+      assert.strictEqual(file.isOpaque, true);
+      assert.strictEqual(file.oldContent, '');
+      assert.strictEqual(file.newContent, 'new content');
+      assert.strictEqual(file.oldHash, null);
+      assert.match(file.newHash, /^[a-f0-9]{64}$/);
+      assert.strictEqual(file.oldByteLength, null);
+      assert.strictEqual(file.newByteLength, 11);
     });
 
     it('should handle deleted files in structured mode', () => {
@@ -292,9 +297,14 @@ describe('format module', () => {
       assert.strictEqual(result.files.length, 1);
       const file = result.files[0];
       assert.strictEqual(file.status, 'deleted');
-      assert.strictEqual(file.changes.length, 1);
-      assert.strictEqual(file.changes[0].removed, 'old content');
-      assert.strictEqual(file.changes[0].added, '');
+      assert.deepStrictEqual(file.changes, []);
+      assert.strictEqual(file.isOpaque, true);
+      assert.strictEqual(file.oldContent, 'old content');
+      assert.strictEqual(file.newContent, '');
+      assert.match(file.oldHash, /^[a-f0-9]{64}$/);
+      assert.strictEqual(file.newHash, null);
+      assert.strictEqual(file.oldByteLength, 11);
+      assert.strictEqual(file.newByteLength, null);
     });
 
     it('should mark binary files with isBinary true and empty changes', () => {
@@ -310,6 +320,10 @@ describe('format module', () => {
       const file = result.files[0];
       assert.strictEqual(file.isBinary, true);
       assert.deepStrictEqual(file.changes, []);
+      assert.match(file.oldHash, /^[a-f0-9]{64}$/);
+      assert.match(file.newHash, /^[a-f0-9]{64}$/);
+      assert.strictEqual(file.oldByteLength, 4);
+      assert.strictEqual(file.newByteLength, 4);
     });
 
     it('should include unchanged files as unchanged in structured mode', () => {
@@ -325,6 +339,234 @@ describe('format module', () => {
       assert.strictEqual(result.files.length, 1);
       assert.strictEqual(result.files[0].status, 'unchanged');
       assert.deepStrictEqual(result.files[0].changes, []);
+      assert.match(result.files[0].oldHash, /^[a-f0-9]{64}$/);
+      assert.strictEqual(result.files[0].oldHash, result.files[0].newHash);
+      assert.strictEqual(result.files[0].oldByteLength, 4);
+      assert.strictEqual(result.files[0].newByteLength, 4);
+      assert.ok(result.files[0].elapsedMs >= 0);
+    });
+
+    it('should include portable hashes, byte lengths, content, and elapsed time', () => {
+      const left = new Map([
+        ['file.js', new TextEncoder().encode('old')]
+      ]);
+      const right = new Map([
+        ['file.js', new TextEncoder().encode('newer')]
+      ]);
+
+      const result = formatDiff(left, right, { structured: true });
+      const file = result.files[0];
+
+      assert.match(file.oldHash, /^[a-f0-9]{64}$/);
+      assert.match(file.newHash, /^[a-f0-9]{64}$/);
+      assert.notStrictEqual(file.oldHash, file.newHash);
+      assert.strictEqual(file.oldByteLength, 3);
+      assert.strictEqual(file.newByteLength, 5);
+      assert.strictEqual(file.oldContent, 'old');
+      assert.strictEqual(file.newContent, 'newer');
+      assert.ok(file.elapsedMs >= 0);
+    });
+
+    it('should omit structured content when dropContent is true', () => {
+      const left = new Map([
+        ['file.js', new TextEncoder().encode('old')]
+      ]);
+      const right = new Map([
+        ['file.js', new TextEncoder().encode('new')]
+      ]);
+
+      const result = formatDiff(left, right, {
+        structured: true,
+        dropContent: true
+      });
+      const file = result.files[0];
+
+      assert.strictEqual(Object.hasOwn(file, 'oldContent'), false);
+      assert.strictEqual(Object.hasOwn(file, 'newContent'), false);
+      assert.match(file.oldHash, /^[a-f0-9]{64}$/);
+      assert.match(file.newHash, /^[a-f0-9]{64}$/);
+    });
+
+    it('should skip formatted output while retaining structured data and counts', () => {
+      const left = new Map([
+        ['file.js', new TextEncoder().encode('old')]
+      ]);
+      const right = new Map([
+        ['file.js', new TextEncoder().encode('new')]
+      ]);
+
+      const result = formatDiff(left, right, {
+        structured: true,
+        skipOutput: true
+      });
+
+      assert.strictEqual(result.output, '');
+      assert.strictEqual(result.filesChanged, 1);
+      assert.strictEqual(result.files.length, 1);
+      assert.ok(result.files[0].changes.length > 0);
+    });
+
+    it('should pair byte-identical additions and deletions as renames', () => {
+      const content = new TextEncoder().encode('moved content');
+      const left = new Map([['old.js', content]]);
+      const right = new Map([['new.js', content]]);
+
+      const result = formatDiff(left, right, { structured: true });
+      const deleted = result.files.find(file => file.path === 'old.js');
+      const added = result.files.find(file => file.path === 'new.js');
+
+      assert.strictEqual(result.renames.length, 1);
+      assert.deepStrictEqual(result.renames[0], {
+        oldPath: 'old.js',
+        newPath: 'new.js',
+        hash: result.renames[0].hash,
+        byteLength: 13
+      });
+      assert.match(result.renames[0].hash, /^[a-f0-9]{64}$/);
+      assert.strictEqual(deleted.diffLevel, 'rename');
+      assert.strictEqual(deleted.renamedTo, result.renames[0]);
+      assert.strictEqual(added.diffLevel, 'rename');
+      assert.strictEqual(added.renamedFrom, result.renames[0]);
+      assert.strictEqual(deleted.isOpaque, undefined);
+      assert.strictEqual(added.isOpaque, undefined);
+    });
+
+    it('should pair content swapped between modified paths as renames', () => {
+      const alpha = new TextEncoder().encode('alpha payload');
+      const beta = new TextEncoder().encode('beta payload');
+      const left = new Map([
+        ['alpha.js', alpha],
+        ['beta.js', beta]
+      ]);
+      const right = new Map([
+        ['alpha.js', beta],
+        ['beta.js', alpha]
+      ]);
+
+      const result = formatDiff(left, right, { structured: true });
+      const alphaEntry = result.files.find(file => file.path === 'alpha.js');
+      const betaEntry = result.files.find(file => file.path === 'beta.js');
+
+      assert.strictEqual(result.renames.length, 2);
+      assert.strictEqual(alphaEntry.status, 'modified');
+      assert.strictEqual(alphaEntry.diffLevel, 'rename');
+      assert.strictEqual(alphaEntry.renamedFrom.oldPath, 'beta.js');
+      assert.strictEqual(alphaEntry.renamedTo.newPath, 'beta.js');
+      assert.deepStrictEqual(alphaEntry.changes, []);
+      assert.strictEqual(betaEntry.status, 'modified');
+      assert.strictEqual(betaEntry.diffLevel, 'rename');
+      assert.strictEqual(betaEntry.renamedFrom.oldPath, 'alpha.js');
+      assert.strictEqual(betaEntry.renamedTo.newPath, 'alpha.js');
+      assert.deepStrictEqual(betaEntry.changes, []);
+    });
+
+    it('should classify token diffs over the size limit as truncated', () => {
+      const left = new Map([
+        ['bundle.js', new TextEncoder().encode('const old = 1;')]
+      ]);
+      const right = new Map([
+        ['bundle.js', new TextEncoder().encode('const newer = 2;')]
+      ]);
+
+      const result = formatDiff(left, right, {
+        structured: true,
+        diffMode: 'tokens',
+        tokenDiffMaxSize: 8
+      });
+
+      assert.strictEqual(result.files[0].diffLevel, 'truncated');
+      assert.strictEqual(result.files[0].truncatedReason, 'size-limit');
+      assert.deepStrictEqual(result.files[0].changes, []);
+      assert.ok(result.output.includes('file size limit exceeded'));
+    });
+
+    it('should classify token diffs over the size delta as truncated', () => {
+      const left = new Map([
+        ['bundle.js', new TextEncoder().encode('aaaa')]
+      ]);
+      const right = new Map([
+        ['bundle.js', new TextEncoder().encode('aaaaaaaa')]
+      ]);
+
+      const result = formatDiff(left, right, {
+        structured: true,
+        diffMode: 'tokens',
+        minifiedMinSize: 1,
+        tokenDiffMaxSizeDelta: 0.2
+      });
+
+      assert.strictEqual(result.files[0].diffLevel, 'truncated');
+      assert.strictEqual(result.files[0].truncatedReason, 'size-delta');
+      assert.ok(result.output.includes('file size delta exceeded'));
+    });
+
+    it('should stop token diffs when the edit budget is exhausted', () => {
+      const left = new Map([
+        ['bundle.js', new TextEncoder().encode('alpha beta gamma')]
+      ]);
+      const right = new Map([
+        ['bundle.js', new TextEncoder().encode('one two three')]
+      ]);
+
+      const result = formatDiff(left, right, {
+        structured: true,
+        diffMode: 'tokens',
+        tokenDiffMaxEditLength: 1
+      });
+
+      assert.strictEqual(result.files[0].diffLevel, 'truncated');
+      assert.strictEqual(result.files[0].truncatedReason, 'edit-budget');
+      assert.deepStrictEqual(result.files[0].changes, []);
+      assert.ok(result.output.includes('edit budget exhausted'));
+    });
+
+    it('should apply the soft budget to token diffs but not line diffs', () => {
+      const left = new Map([
+        ['bundle.js', new TextEncoder().encode('const old = 1;')],
+        ['lines.js', new TextEncoder().encode('old\n')]
+      ]);
+      const right = new Map([
+        ['bundle.js', new TextEncoder().encode('const newer = 2;')],
+        ['lines.js', new TextEncoder().encode('new\n')]
+      ]);
+
+      const tokenResult = formatDiff(
+        new Map([['bundle.js', left.get('bundle.js')]]),
+        new Map([['bundle.js', right.get('bundle.js')]]),
+        {
+          structured: true,
+          diffMode: 'tokens',
+          perSpecSoftBudgetMs: 0
+        }
+      );
+      const lineResult = formatDiff(
+        new Map([['lines.js', left.get('lines.js')]]),
+        new Map([['lines.js', right.get('lines.js')]]),
+        {
+          structured: true,
+          diffMode: 'lines',
+          perSpecSoftBudgetMs: 0
+        }
+      );
+
+      assert.strictEqual(tokenResult.files[0].timeoutEvent, true);
+      assert.deepStrictEqual(tokenResult.files[0].changes, []);
+      assert.ok(tokenResult.output.includes('comparison time budget exhausted'));
+      assert.strictEqual(lineResult.files[0].diffLevel, 'line');
+      assert.ok(lineResult.files[0].changes.length > 0);
+      assert.ok(lineResult.output.includes('@@ '));
+    });
+
+    it('should preserve binary classification for unchanged files', () => {
+      const bytes = new Uint8Array([0x89, 0x50, 0x4E, 0x47]);
+      const result = formatDiff(
+        new Map([['image.png', bytes]]),
+        new Map([['image.png', bytes]]),
+        { structured: true }
+      );
+
+      assert.strictEqual(result.files[0].status, 'unchanged');
+      assert.strictEqual(result.files[0].isBinary, true);
     });
 
     it('should not include files array when structured is false', () => {

@@ -15,6 +15,28 @@
 
 import { shouldPrintPatch } from './binary.js';
 import { areIdentical, computeTokenChanges, computeLineChanges, computeDiff, decodeBytes, diffTokens, hasChanges, normalizeLineEndings } from './diff.js';
+import { sha256 } from '@noble/hashes/sha2.js';
+import { bytesToHex } from '@noble/hashes/utils.js';
+
+/**
+ * Compute a portable SHA-256 digest for a byte buffer.
+ *
+ * @param {Uint8Array | undefined} bytes
+ * @returns {string | null}
+ */
+function sha256Hex(bytes) {
+  return bytes ? bytesToHex(sha256(bytes)) : null;
+}
+
+/**
+ * Return a byte buffer's length, or null when that side is absent.
+ *
+ * @param {Uint8Array | undefined} bytes
+ * @returns {number | null}
+ */
+function byteLength(bytes) {
+  return bytes ? bytes.length : null;
+}
 
 /**
  * Return the length of the longest line in a string.
@@ -52,6 +74,14 @@ function maxLineLength(content) {
  * @property {number} [longLineThreshold] - Line length threshold for auto token-diff (default: 500)
  * @property {number} [minifiedMinSize] - Minimum file size for long-line heuristic (default: 5000)
  * @property {number} [tokenDiffContext] - Characters of context around token-diff changes (default: 40)
+ * @property {boolean} [skipOutput] - Skip formatted output while retaining statistics and structured data (default: false)
+ * @property {boolean} [dropContent] - Omit decoded old/new content from structured entries (default: false)
+ * @property {number} [perSpecSoftBudgetMs] - Soft wall-clock budget for token-diff dispatch across the complete comparison (default: Infinity)
+ * @property {number} [perFileSizePerMs] - Estimated token-diff throughput used by the soft-budget preflight, in bytes per millisecond (default: 100)
+ * @property {number} [tokenDiffMaxSize] - Maximum side size eligible for token diff (default: 2,000,000)
+ * @property {number} [tokenDiffMaxSizeDelta] - Maximum relative size delta eligible for token diff (default: 0.2)
+ * @property {number} [tokenDiffMaxEditLength] - Maximum Myers edit distance for token diff (default: 10,000)
+ * @property {number} [tokenDiffTimeoutMs] - Per-file token-diff timeout backstop (default: 30,000)
  */
 
 /**
@@ -61,6 +91,8 @@ function maxLineLength(content) {
  * @property {number} filesChanged - Number of files with changes
  * @property {number} filesAdded - Number of files added
  * @property {number} filesDeleted - Number of files deleted
+ * @property {StructuredFileDiff[]} [files] - Per-file data in structured mode
+ * @property {RenamePair[]} [renames] - Byte-identical content moves detected in structured mode
  */
 
 /**
@@ -187,13 +219,35 @@ export function formatNameOnly(paths) {
 }
 
 /**
+ * Byte-identical content moved between paths.
+ *
+ * @typedef {Object} RenamePair
+ * @property {string} oldPath
+ * @property {string} newPath
+ * @property {string} hash
+ * @property {number} byteLength
+ */
+
+/**
  * Structured per-file diff with change pairs.
  * @typedef {Object} StructuredFileDiff
  * @property {string} path
  * @property {'modified'|'added'|'deleted'|'unchanged'} status
  * @property {boolean} isBinary
  * @property {Array<import('./diff.js').TokenChange | import('./diff.js').LineChange>} changes
- * @property {'line'|'token'} [diffLevel]
+ * @property {'line'|'token'|'truncated'|'rename'} [diffLevel]
+ * @property {'size-limit'|'size-delta'|'edit-budget'} [truncatedReason]
+ * @property {RenamePair} [renamedFrom]
+ * @property {RenamePair} [renamedTo]
+ * @property {string} [oldContent]
+ * @property {string} [newContent]
+ * @property {string | null} oldHash
+ * @property {string | null} newHash
+ * @property {number | null} oldByteLength
+ * @property {number | null} newByteLength
+ * @property {number} elapsedMs
+ * @property {boolean} [timeoutEvent]
+ * @property {boolean} [isOpaque]
  */
 
 /**
@@ -242,7 +296,9 @@ function formatTokenDiffText(path, oldContent, newContent, status, options = {})
     srcPrefix = 'a/',
     dstPrefix = 'b/',
     noPrefix = false,
-    tokenDiffContext = 40
+    tokenDiffContext = 40,
+    tokenDiffMaxEditLength = 10_000,
+    tokenDiffTimeoutMs = 30_000
   } = options;
 
   const srcPfx = noPrefix ? '' : srcPrefix;
@@ -271,7 +327,20 @@ function formatTokenDiffText(path, oldContent, newContent, status, options = {})
     return '';
   }
 
-  const rawChanges = diffTokens(oldNormalized, newNormalized);
+  const rawChanges = diffTokens(oldNormalized, newNormalized, {
+    maxEditLength: tokenDiffMaxEditLength,
+    timeout: tokenDiffTimeoutMs
+  });
+  if (rawChanges === undefined) {
+    return formatTruncatedHeader(
+      path,
+      status,
+      oldContent.length,
+      newContent.length,
+      'edit-budget',
+      options
+    );
+  }
 
   // Build segments: each is either an unchanged text block or an inline change marker
   /** @type {Array<{type: 'unchanged'|'change', text: string}>} */
@@ -328,6 +397,39 @@ function formatTokenDiffText(path, oldContent, newContent, status, options = {})
 }
 
 /**
+ * Format a marker for a token diff that was intentionally skipped.
+ *
+ * @param {string} path
+ * @param {'added'|'deleted'|'modified'} status
+ * @param {number} oldSize
+ * @param {number} newSize
+ * @param {'size-limit'|'size-delta'|'edit-budget'|'time-budget'} reason
+ * @param {FormatOptions} [options]
+ * @returns {string}
+ */
+function formatTruncatedHeader(path, status, oldSize, newSize, reason, options = {}) {
+  const {
+    srcPrefix = 'a/',
+    dstPrefix = 'b/',
+    noPrefix = false
+  } = options;
+  const srcPfx = noPrefix ? '' : srcPrefix;
+  const dstPfx = noPrefix ? '' : dstPrefix;
+  const reasonText = {
+    'size-limit': 'file size limit exceeded',
+    'size-delta': 'file size delta exceeded',
+    'edit-budget': 'edit budget exhausted',
+    'time-budget': 'comparison time budget exhausted'
+  }[reason];
+
+  return [
+    ...buildDiffHeader(path, status, srcPfx, dstPfx),
+    `Diff truncated (${reasonText}; ${oldSize} -> ${newSize} bytes)`,
+    ''
+  ].join('\n');
+}
+
+/**
  * Detect whether a file should use token-diff based on long-line heuristic.
  *
  * @param {string} oldContent - Old file content
@@ -339,6 +441,143 @@ function formatTokenDiffText(path, oldContent, newContent, status, options = {})
 function detectLongLines(oldContent, newContent, longLineThreshold, minifiedMinSize) {
   return (maxLineLength(oldContent) > longLineThreshold || maxLineLength(newContent) > longLineThreshold) &&
     (oldContent.length > minifiedMinSize || newContent.length > minifiedMinSize);
+}
+
+/**
+ * Decide whether token diff should be skipped based on file shape.
+ *
+ * @param {string} oldContent
+ * @param {string} newContent
+ * @param {number} minifiedMinSize
+ * @param {number} tokenDiffMaxSize
+ * @param {number} tokenDiffMaxSizeDelta
+ * @returns {'size-limit'|'size-delta'|null}
+ */
+function tokenDiffSizeGuard(
+  oldContent,
+  newContent,
+  minifiedMinSize,
+  tokenDiffMaxSize,
+  tokenDiffMaxSizeDelta
+) {
+  const maxSize = Math.max(oldContent.length, newContent.length);
+  if (maxSize > tokenDiffMaxSize) return 'size-limit';
+
+  const relativeDelta = maxSize === 0
+    ? 0
+    : Math.abs(oldContent.length - newContent.length) / maxSize;
+  if (
+    oldContent.length >= minifiedMinSize &&
+    newContent.length >= minifiedMinSize &&
+    relativeDelta > tokenDiffMaxSizeDelta
+  ) {
+    return 'size-delta';
+  }
+
+  return null;
+}
+
+/**
+ * Check whether a token diff is unlikely to finish inside the remaining
+ * whole-comparison budget.
+ *
+ * @param {number} deadline
+ * @param {number} contentSize
+ * @param {number} bytesPerMs
+ * @returns {boolean}
+ */
+function tokenDiffExceedsTimeBudget(deadline, contentSize, bytesPerMs) {
+  const remainingMs = deadline - performance.now();
+  const estimatedMs = bytesPerMs > 0 ? contentSize / bytesPerMs : 0;
+  return remainingMs <= 0 || remainingMs < estimatedMs;
+}
+
+/**
+ * Pair byte-identical content that moved between paths.
+ *
+ * @param {Map<string, Uint8Array>} leftTree
+ * @param {Map<string, Uint8Array>} rightTree
+ * @returns {{
+ *   renames: RenamePair[],
+ *   renamedFromByPath: Map<string, RenamePair>,
+ *   renamedToByPath: Map<string, RenamePair>,
+ *   leftHashByPath: Map<string, string>,
+ *   rightHashByPath: Map<string, string>
+ * }}
+ */
+function pairRenames(leftTree, rightTree) {
+  /** @type {Map<string, string>} */
+  const leftHashByPath = new Map();
+  /** @type {Map<string, string>} */
+  const rightHashByPath = new Map();
+  /** @type {Map<string, string[]>} */
+  const leftPathsByHash = new Map();
+  /** @type {Map<string, string[]>} */
+  const rightPathsByHash = new Map();
+
+  for (const [path, bytes] of leftTree) {
+    const hash = bytesToHex(sha256(bytes));
+    leftHashByPath.set(path, hash);
+    const paths = leftPathsByHash.get(hash) ?? [];
+    paths.push(path);
+    leftPathsByHash.set(hash, paths);
+  }
+  for (const [path, bytes] of rightTree) {
+    const hash = bytesToHex(sha256(bytes));
+    rightHashByPath.set(path, hash);
+    const paths = rightPathsByHash.get(hash) ?? [];
+    paths.push(path);
+    rightPathsByHash.set(hash, paths);
+  }
+
+  /** @type {RenamePair[]} */
+  const renames = [];
+  /** @type {Map<string, RenamePair>} */
+  const renamedFromByPath = new Map();
+  /** @type {Map<string, RenamePair>} */
+  const renamedToByPath = new Map();
+  const consumedLeft = new Set();
+  const consumedRight = new Set();
+
+  const sharedHashes = [...leftPathsByHash.keys()]
+    .filter(hash => rightPathsByHash.has(hash))
+    .sort();
+
+  for (const hash of sharedHashes) {
+    const leftPaths = leftPathsByHash.get(hash) ?? [];
+    const rightPaths = rightPathsByHash.get(hash) ?? [];
+    const leftCandidates = leftPaths
+      .filter(path => !consumedLeft.has(path) && rightHashByPath.get(path) !== hash)
+      .sort();
+    const rightCandidates = rightPaths
+      .filter(path => !consumedRight.has(path) && leftHashByPath.get(path) !== hash)
+      .sort();
+
+    const pairCount = Math.min(leftCandidates.length, rightCandidates.length);
+    for (let index = 0; index < pairCount; index++) {
+      const oldPath = leftCandidates[index];
+      const newPath = rightCandidates[index];
+      const pair = {
+        oldPath,
+        newPath,
+        hash,
+        byteLength: leftTree.get(oldPath)?.length ?? 0
+      };
+      renames.push(pair);
+      renamedFromByPath.set(newPath, pair);
+      renamedToByPath.set(oldPath, pair);
+      consumedLeft.add(oldPath);
+      consumedRight.add(newPath);
+    }
+  }
+
+  return {
+    renames,
+    renamedFromByPath,
+    renamedToByPath,
+    leftHashByPath,
+    rightHashByPath
+  };
 }
 
 /**
@@ -375,11 +614,23 @@ export function formatDiff(leftTree, rightTree, options = {}) {
     minifiedMinSize = 5000,
     srcPrefix = 'a/',
     dstPrefix = 'b/',
-    noPrefix = false
+    noPrefix = false,
+    skipOutput = false,
+    dropContent = false,
+    perSpecSoftBudgetMs = Number.POSITIVE_INFINITY,
+    perFileSizePerMs = 100,
+    tokenDiffMaxSize = 2_000_000,
+    tokenDiffMaxSizeDelta = 0.2,
+    tokenDiffMaxEditLength = 10_000,
+    tokenDiffTimeoutMs = 30_000
   } = options;
 
   const srcPfx = noPrefix ? '' : srcPrefix;
   const dstPfx = noPrefix ? '' : dstPrefix;
+  const loopStart = performance.now();
+  const softDeadline = Number.isFinite(perSpecSoftBudgetMs)
+    ? loopStart + perSpecSoftBudgetMs
+    : Number.POSITIVE_INFINITY;
 
   // Collect all unique paths
   const allPaths = new Set([...leftTree.keys(), ...rightTree.keys()]);
@@ -399,7 +650,10 @@ export function formatDiff(leftTree, rightTree, options = {}) {
   let filesAdded = 0;
   let filesDeleted = 0;
 
+  const renameInfo = structured ? pairRenames(leftTree, rightTree) : null;
+
   for (const path of sortedPaths) {
+    const perFileStart = performance.now();
     const left = leftTree.get(path);
     const right = rightTree.get(path);
 
@@ -427,7 +681,18 @@ export function formatDiff(leftTree, rightTree, options = {}) {
       if (areIdentical(left, right)) {
         status = 'unchanged';
         if (structured) {
-          files.push({ path, status: 'unchanged', isBinary: false, changes: [] });
+          const hash = renameInfo?.leftHashByPath.get(path) ?? sha256Hex(left);
+          files.push({
+            path,
+            status: 'unchanged',
+            isBinary,
+            changes: [],
+            oldHash: hash,
+            newHash: hash,
+            oldByteLength: left.length,
+            newByteLength: right.length,
+            elapsedMs: performance.now() - perFileStart
+          });
         }
         continue; // Skip unchanged files in output
       }
@@ -443,36 +708,138 @@ export function formatDiff(leftTree, rightTree, options = {}) {
     // Long-line heuristic (shared by structured + auto diff mode).
     const hasLongLines = !isBinary && status === 'modified' &&
       detectLongLines(oldContent, newContent, longLineThreshold, minifiedMinSize);
+    const useTokenDiff = diffMode === 'tokens' || (diffMode === 'auto' && hasLongLines);
 
-    // Build structured entry if requested
+    let tokenDiffTimedOut = false;
+
+    // Build structured entry if requested.
     if (structured) {
+      const oldHash = left
+        ? renameInfo?.leftHashByPath.get(path) ?? sha256Hex(left)
+        : null;
+      const newHash = right
+        ? renameInfo?.rightHashByPath.get(path) ?? sha256Hex(right)
+        : null;
+      const oldByteLength = byteLength(left);
+      const newByteLength = byteLength(right);
+      const renamedFrom = renameInfo?.renamedFromByPath.get(path);
+      const renamedTo = renameInfo?.renamedToByPath.get(path);
+
       if (isBinary) {
-        files.push({ path, status, isBinary: true, changes: [] });
-      } else {
-        let changes;
-        /** @type {'line'|'token'} */
-        let diffLevel;
-        if (status === 'added') {
-          changes = [{ removed: '', added: newContent, oldOffset: 0, newOffset: 0, line: 1, column: 1 }];
-          diffLevel = 'token';
-        } else if (status === 'deleted') {
-          changes = [{ removed: oldContent, added: '', oldOffset: 0, newOffset: 0, line: 1, column: 1 }];
-          diffLevel = 'token';
-        } else {
-          if (hasLongLines) {
-            changes = computeTokenChanges(oldContent, newContent, { tokenDiffContext: options.tokenDiffContext });
-            diffLevel = 'token';
-          } else {
-            changes = computeLineChanges(oldContent, newContent);
-            diffLevel = 'line';
-          }
+        /** @type {StructuredFileDiff} */
+        const entry = {
+          path,
+          status,
+          isBinary: true,
+          changes: [],
+          oldHash,
+          newHash,
+          oldByteLength,
+          newByteLength,
+          elapsedMs: 0
+        };
+        if (renamedFrom) {
+          entry.renamedFrom = renamedFrom;
+          entry.diffLevel = 'rename';
         }
-        files.push({ path, status, isBinary: false, changes, diffLevel });
+        if (renamedTo) {
+          entry.renamedTo = renamedTo;
+          entry.diffLevel = 'rename';
+        }
+        entry.elapsedMs = performance.now() - perFileStart;
+        files.push(entry);
+      } else {
+        /** @type {Array<import('./diff.js').TokenChange | import('./diff.js').LineChange>} */
+        let changes = [];
+        /** @type {'line'|'token'|'truncated'|'rename'} */
+        let diffLevel = 'token';
+        /** @type {'size-limit'|'size-delta'|'edit-budget'|undefined} */
+        let truncatedReason;
+
+        if (renamedFrom || renamedTo) {
+          diffLevel = 'rename';
+        } else if (status === 'added' || status === 'deleted') {
+          // One-sided content stays available on oldContent/newContent unless
+          // dropContent is requested. Avoid duplicating it in changes[].
+          diffLevel = 'token';
+        } else if (useTokenDiff) {
+          const sizeGuard = tokenDiffSizeGuard(
+            oldContent,
+            newContent,
+            minifiedMinSize,
+            tokenDiffMaxSize,
+            tokenDiffMaxSizeDelta
+          );
+          const contentSize = Math.max(oldContent.length, newContent.length);
+
+          if (sizeGuard) {
+            diffLevel = 'truncated';
+            truncatedReason = sizeGuard;
+          } else if (
+            tokenDiffExceedsTimeBudget(
+              softDeadline,
+              contentSize,
+              perFileSizePerMs
+            )
+          ) {
+            tokenDiffTimedOut = true;
+          } else {
+            const tokenChanges = computeTokenChanges(oldContent, newContent, {
+              tokenDiffContext: options.tokenDiffContext,
+              maxEditLength: tokenDiffMaxEditLength,
+              timeoutMs: tokenDiffTimeoutMs
+            });
+            if (tokenChanges === null) {
+              diffLevel = 'truncated';
+              truncatedReason = 'edit-budget';
+            } else {
+              changes = tokenChanges;
+            }
+          }
+        } else {
+          changes = computeLineChanges(oldContent, newContent);
+          diffLevel = 'line';
+        }
+
+        /** @type {StructuredFileDiff} */
+        const entry = {
+          path,
+          status,
+          isBinary: false,
+          changes,
+          diffLevel,
+          oldHash,
+          newHash,
+          oldByteLength,
+          newByteLength,
+          elapsedMs: 0
+        };
+        if (!dropContent) {
+          entry.oldContent = oldContent;
+          entry.newContent = newContent;
+        }
+        if (truncatedReason) entry.truncatedReason = truncatedReason;
+        if (renamedFrom) entry.renamedFrom = renamedFrom;
+        if (renamedTo) entry.renamedTo = renamedTo;
+        if (
+          (status === 'added' || status === 'deleted') &&
+          !renamedFrom &&
+          !renamedTo
+        ) {
+          entry.isOpaque = true;
+        }
+        if (tokenDiffTimedOut) entry.timeoutEvent = true;
+        entry.elapsedMs = performance.now() - perFileStart;
+        files.push(entry);
       }
     }
 
     // Name-only mode: just collect paths
     if (nameOnly) {
+      continue;
+    }
+
+    if (skipOutput) {
       continue;
     }
 
@@ -482,11 +849,53 @@ export function formatDiff(leftTree, rightTree, options = {}) {
       continue;
     }
 
-    const useTokenDiff = diffMode === 'tokens' || (diffMode === 'auto' && hasLongLines);
-
     if (useTokenDiff) {
-      const out = formatTokenDiffText(path, oldContent, newContent, status, options);
-      if (out) outputParts.push(out);
+      const sizeGuard = tokenDiffSizeGuard(
+        oldContent,
+        newContent,
+        minifiedMinSize,
+        tokenDiffMaxSize,
+        tokenDiffMaxSizeDelta
+      );
+      const contentSize = Math.max(oldContent.length, newContent.length);
+
+      if (sizeGuard) {
+        outputParts.push(
+          formatTruncatedHeader(
+            path,
+            status,
+            oldContent.length,
+            newContent.length,
+            sizeGuard,
+            options
+          )
+        );
+      } else if (
+        tokenDiffTimedOut ||
+        tokenDiffExceedsTimeBudget(
+          softDeadline,
+          contentSize,
+          perFileSizePerMs
+        )
+      ) {
+        outputParts.push(
+          formatTruncatedHeader(
+            path,
+            status,
+            oldContent.length,
+            newContent.length,
+            'time-budget',
+            options
+          )
+        );
+      } else {
+        const out = formatTokenDiffText(path, oldContent, newContent, status, {
+          ...options,
+          tokenDiffMaxEditLength,
+          tokenDiffTimeoutMs
+        });
+        if (out) outputParts.push(out);
+      }
     } else {
       // Standard unified diff — use already-decoded content directly
       const oldPath = status === 'added' ? '/dev/null' : `${srcPfx}${path}`;
@@ -505,6 +914,8 @@ export function formatDiff(leftTree, rightTree, options = {}) {
   let output;
   if (nameOnly) {
     output = formatNameOnly(changedPaths);
+  } else if (skipOutput) {
+    output = '';
   } else {
     output = outputParts.join('\n');
   }
@@ -519,6 +930,7 @@ export function formatDiff(leftTree, rightTree, options = {}) {
 
   if (structured) {
     result.files = files;
+    if (renameInfo) result.renames = renameInfo.renames;
   }
 
   return result;
@@ -541,7 +953,9 @@ export function formatFileDiff(path, left, right, options = {}) {
     text = false,
     diffMode = 'auto',
     longLineThreshold = 500,
-    minifiedMinSize = 5000
+    minifiedMinSize = 5000,
+    tokenDiffMaxSize = 2_000_000,
+    tokenDiffMaxSizeDelta = 0.2
   } = options;
 
   // Determine status
@@ -578,6 +992,23 @@ export function formatFileDiff(path, left, right, options = {}) {
   const useTokenDiff = diffMode === 'tokens' || (diffMode === 'auto' && hasLongLines);
 
   if (useTokenDiff) {
+    const sizeGuard = tokenDiffSizeGuard(
+      oldContent,
+      newContent,
+      minifiedMinSize,
+      tokenDiffMaxSize,
+      tokenDiffMaxSizeDelta
+    );
+    if (sizeGuard) {
+      return formatTruncatedHeader(
+        path,
+        status,
+        oldContent.length,
+        newContent.length,
+        sizeGuard,
+        options
+      );
+    }
     const out = formatTokenDiffText(path, oldContent, newContent, status, options);
     return out || null;
   }

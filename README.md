@@ -224,8 +224,27 @@ type DiffOptions = {
   srcPrefix?: string;           // Source prefix (default: 'a/')
   dstPrefix?: string;           // Destination prefix (default: 'b/')
   text?: boolean;               // Treat binary files as text
+  structured?: boolean;         // Include per-file data in diffWithStats()
+  diffMode?: 'lines' | 'tokens' | 'auto'; // Default: 'auto'
+  longLineThreshold?: number;   // Auto token-diff threshold (default: 500)
+  minifiedMinSize?: number;     // Auto token-diff minimum size (default: 5000)
+  tokenDiffContext?: number;    // Token-diff context characters (default: 40)
+  normalizeGzip?: boolean;      // Compare *.gz contents after decompression
+  skipOutput?: boolean;         // Keep metadata but omit formatted output
+  dropContent?: boolean;        // Omit content from structured entries
+  perSpecSoftBudgetMs?: number; // Soft budget for token-diff dispatch
+  perFileSizePerMs?: number;    // Token-diff throughput estimate (default: 100)
+  tokenDiffMaxSize?: number;    // Maximum token-diff side size (default: 2,000,000)
+  tokenDiffMaxSizeDelta?: number; // Maximum relative delta (default: 0.2)
+  tokenDiffMaxEditLength?: number; // Myers edit cap (default: 10,000)
+  tokenDiffTimeoutMs?: number;  // Per-file timeout backstop (default: 30,000)
+  maxTarballSize?: number;      // Compressed tarball limit (default: 20MB)
 };
 ```
+
+`normalizeGzip` is opt-in. It rekeys a single-file gzip asset without its `.gz` suffix and compares the decompressed bytes. It leaves `.tar.gz` files, gzip-compressed tar data, and invalid gzip data untouched. When the inner path already exists, it keeps the `.gz` path but still compares the decompressed bytes.
+
+The token-diff guards apply to token mode only. Normal line diffs continue after the soft budget expires. A guarded token diff returns a short marker in `output` and records the reason in structured data.
 
 ### `diffWithStats(left, right, options?)`
 
@@ -234,13 +253,20 @@ Like `diff()`, but returns metadata about the changes:
 ```javascript
 import { diffWithStats } from 'difftar';
 
-const result = await diffWithStats(left, right);
+const result = await diffWithStats(left, right, {
+  structured: true,
+  skipOutput: true
+});
 
 console.log(`${result.filesChanged} files changed`);
 console.log(`${result.filesAdded} files added`);
 console.log(`${result.filesDeleted} files deleted`);
-console.log(result.output); // The diff string
+console.log(result.output); // Empty because skipOutput is true
+console.log(result.files);  // Per-file hashes, sizes, content, and changes
+console.log(result.renames); // Byte-identical content moves
 ```
+
+Structured entries include `oldHash`, `newHash`, byte lengths, elapsed time, binary status, and line- or token-level changes. Added and deleted file content lives in `oldContent` or `newContent` instead of being duplicated in `changes`. Set `dropContent` when hashes and change metadata are sufficient. Byte-identical additions and deletions are paired in `renames` and linked from their file entries.
 
 ### `extractPackage(config)`
 
