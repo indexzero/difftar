@@ -122,6 +122,39 @@ describe('extractTarball', () => {
     assert.ok(!files.has('package/deep/nested/path/file.js'));
   });
 
+  it('strips a non-standard common top-level directory', async () => {
+    const tarData = await createTar([
+      { name: 'angular/index.d.ts', content: 'export {};' },
+      { name: 'angular/package.json', content: '{"name":"angular"}' }
+    ]);
+
+    const files = await extractTarball(streamFromBytes(tarData));
+
+    assert.deepStrictEqual([...files.keys()], ['index.d.ts', 'package.json']);
+  });
+
+  it('normalizes leading and nested dot-slash segments around the prefix', async () => {
+    const tarData = await createTar([
+      { name: './package/./dist/index.js', content: 'export {};' }
+    ]);
+
+    const files = await extractTarball(streamFromBytes(tarData));
+
+    assert.deepStrictEqual([...files.keys()], ['dist/index.js']);
+  });
+
+  it('preserves paths when file entries do not share one top-level directory', async () => {
+    const tarData = await createTar([
+      { name: 'package/index.js', content: 'export {};' },
+      { name: 'README.md', content: '# Read me' }
+    ]);
+
+    const files = await extractTarball(streamFromBytes(tarData));
+
+    assert.ok(files.has('package/index.js'));
+    assert.ok(files.has('README.md'));
+  });
+
   it('handles files without package/ prefix', async () => {
     // Some tarballs might not have the package/ prefix
     const tarData = await createTar([
@@ -360,6 +393,24 @@ describe('extractTarballWithOptions', () => {
     assert.ok(files.has('index.js'));
     assert.ok(files.has('utils.js'));
     assert.ok(!files.has('style.css'));
+  });
+
+  it('passes normalized non-standard paths to filters', async () => {
+    const seen = [];
+    const tarData = await createTar([
+      { name: 'angular/index.js', content: '// js' },
+      { name: 'angular/style.css', content: '/* css */' }
+    ]);
+
+    const files = await extractTarballWithOptions(streamFromBytes(tarData), {
+      filter: (path) => {
+        seen.push(path);
+        return path.endsWith('.js');
+      }
+    });
+
+    assert.deepStrictEqual(seen, ['index.js', 'style.css']);
+    assert.deepStrictEqual([...files.keys()], ['index.js']);
   });
 
   it('filter receives header information', async () => {

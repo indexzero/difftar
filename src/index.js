@@ -56,6 +56,15 @@ import { computeTokenChanges, computeLineChanges, computeDiff, computeTreeDiff, 
  * @property {number} [maxTarballSize] - Maximum tarball size in bytes (default: 20MB)
  * @property {number} [longLineThreshold] - Max line length (chars) before switching to token-diff in auto mode (default: 500)
  * @property {number} [minifiedMinSize] - Min file size (bytes) for the long-line heuristic to apply (default: 5000)
+ * @property {boolean} [normalizeGzip] - Compare single-file `*.gz` assets by their decompressed contents (default: false)
+ * @property {boolean} [skipOutput] - Skip formatted output while retaining statistics and structured data (default: false)
+ * @property {boolean} [dropContent] - Omit decoded content from structured entries (default: false)
+ * @property {number} [perSpecSoftBudgetMs] - Soft wall-clock budget for token-diff dispatch across the comparison (default: Infinity)
+ * @property {number} [perFileSizePerMs] - Estimated token-diff throughput for soft-budget preflight, in bytes per millisecond (default: 100)
+ * @property {number} [tokenDiffMaxSize] - Maximum side size eligible for token diff (default: 2,000,000)
+ * @property {number} [tokenDiffMaxSizeDelta] - Maximum relative size delta eligible for token diff (default: 0.2)
+ * @property {number} [tokenDiffMaxEditLength] - Maximum Myers edit distance for token diff (default: 10,000)
+ * @property {number} [tokenDiffTimeoutMs] - Per-file token-diff timeout backstop (default: 30,000)
  */
 
 /**
@@ -65,6 +74,8 @@ import { computeTokenChanges, computeLineChanges, computeDiff, computeTreeDiff, 
  * @property {number} filesChanged - Number of files with changes
  * @property {number} filesAdded - Number of files added
  * @property {number} filesDeleted - Number of files deleted
+ * @property {import('./format.js').StructuredFileDiff[]} [files] - Per-file data when structured output is enabled
+ * @property {import('./format.js').RenamePair[]} [renames] - Byte-identical content moves when structured output is enabled
  */
 
 /**
@@ -87,6 +98,68 @@ async function acquireFiles(config) {
   const files = await extractTarball(tarStream);
 
   return files;
+}
+
+/**
+ * Decompress a gzip buffer with the web-standard Compression Streams API.
+ *
+ * @param {Uint8Array} bytes
+ * @returns {Promise<Uint8Array>}
+ */
+async function gunzipBytes(bytes) {
+  const stream = new Blob([new Uint8Array(bytes).buffer])
+    .stream()
+    .pipeThrough(new DecompressionStream('gzip'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+
+/**
+ * Replace single-file gzip assets with their represented contents.
+ *
+ * The entry is re-keyed without its `.gz` suffix so extension-aware diff
+ * consumers can inspect the decompressed data. Tar archives and collisions
+ * keep their original paths, and invalid gzip data remains untouched.
+ *
+ * @param {Map<string, Uint8Array>} files
+ * @returns {Promise<void>}
+ */
+async function normalizeGzipEntries(files) {
+  /** @type {Array<{oldPath: string, newPath: string, bytes: Uint8Array}>} */
+  const rewrites = [];
+
+  for (const [path, bytes] of files) {
+    const lowerPath = path.toLowerCase();
+    if (!lowerPath.endsWith('.gz') || lowerPath.endsWith('.tar.gz')) continue;
+    if (bytes.length < 2 || bytes[0] !== 0x1f || bytes[1] !== 0x8b) continue;
+
+    try {
+      const decompressed = await gunzipBytes(bytes);
+      if (
+        decompressed.length >= 262 &&
+        decompressed[257] === 0x75 &&
+        decompressed[258] === 0x73 &&
+        decompressed[259] === 0x74 &&
+        decompressed[260] === 0x61 &&
+        decompressed[261] === 0x72
+      ) {
+        continue;
+      }
+
+      const innerPath = path.slice(0, -'.gz'.length);
+      rewrites.push({
+        oldPath: path,
+        newPath: files.has(innerPath) ? path : innerPath,
+        bytes: decompressed
+      });
+    } catch {
+      // Invalid or unsupported gzip data keeps its original bytes and path.
+    }
+  }
+
+  for (const { oldPath, newPath, bytes } of rewrites) {
+    if (oldPath !== newPath) files.delete(oldPath);
+    files.set(newPath, bytes);
+  }
 }
 
 /**
@@ -163,6 +236,13 @@ export async function diff(left, right, options = {}) {
     acquireFiles(right)
   ]);
 
+  if (options.normalizeGzip) {
+    await Promise.all([
+      normalizeGzipEntries(leftFiles),
+      normalizeGzipEntries(rightFiles)
+    ]);
+  }
+
   // Compute and format diff
   const result = formatDiff(leftFiles, rightFiles, options);
 
@@ -213,6 +293,13 @@ export async function diffWithStats(left, right, options = {}) {
     acquireFiles(left),
     acquireFiles(right)
   ]);
+
+  if (options.normalizeGzip) {
+    await Promise.all([
+      normalizeGzipEntries(leftFiles),
+      normalizeGzipEntries(rightFiles)
+    ]);
+  }
 
   // Compute and format diff
   return formatDiff(leftFiles, rightFiles, options);

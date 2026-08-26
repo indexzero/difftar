@@ -295,6 +295,16 @@ describe('diff module', () => {
       assert.strictEqual(changes[0].line, 2);
       assert.strictEqual(changes[0].column, 10);
     });
+
+    it('should return null when the edit budget is exhausted', () => {
+      const changes = computeTokenChanges(
+        'alpha beta gamma',
+        'one two three',
+        { maxEditLength: 1 }
+      );
+
+      assert.strictEqual(changes, null);
+    });
   });
 
   describe('computeLineChanges', () => {

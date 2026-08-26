@@ -30,11 +30,58 @@ const FILE_TYPES = new Set(['file']);
 const SYMLINK_TYPES = new Set(['symlink', 'link']);
 
 /**
- * Regex to strip the `package/` prefix from npm tarball paths.
- * npm tarballs always have a `package/` root directory.
- * @type {RegExp}
+ * Strip redundant leading `./` path segments.
+ *
+ * @param {string} path
+ * @returns {string}
  */
-const PACKAGE_PREFIX = /^package\//;
+function stripLeadingDotSlash(path) {
+  return path.replace(/^(?:\.\/)+/, '');
+}
+
+/**
+ * Find the single top-level directory shared by every file entry.
+ *
+ * npm normally uses `package/`, but older and non-standard tarballs may use
+ * another directory name. Returning null keeps mixed layouts unchanged.
+ *
+ * @param {string[]} paths
+ * @returns {string | null}
+ */
+function commonTopLevelDir(paths) {
+  if (paths.length === 0) return null;
+
+  let topDir = null;
+  for (const rawPath of paths) {
+    const path = stripLeadingDotSlash(rawPath);
+    const slash = path.indexOf('/');
+    if (slash === -1) return null;
+
+    const head = path.slice(0, slash);
+    if (topDir === null) {
+      topDir = head;
+    } else if (head !== topDir) {
+      return null;
+    }
+  }
+
+  return topDir;
+}
+
+/**
+ * Normalize a tar entry path to its unpacked-package path.
+ *
+ * @param {string} path
+ * @param {string | null} topDir
+ * @returns {string}
+ */
+function stripTopLevelDir(path, topDir) {
+  let normalized = stripLeadingDotSlash(path);
+  if (topDir !== null && normalized.startsWith(`${topDir}/`)) {
+    normalized = stripLeadingDotSlash(normalized.slice(topDir.length + 1));
+  }
+  return normalized;
+}
 
 /**
  * Result of tarball extraction - a map of file paths to their contents.
@@ -104,7 +151,9 @@ async function streamToBytes(stream) {
  * Takes an uncompressed tar stream (use decompress() first for .tgz files)
  * and extracts all file entries into a Map keyed by path.
  *
- * Strips the `package/` prefix that npm tarballs always include.
+ * Strips the common top-level directory so paths match the unpacked-package
+ * view. Standard `package/` archives and non-standard layouts such as
+ * `angular/` therefore normalize to the same paths.
  * Errors on symlinks since npm strips them on publish.
  *
  * @param {ReadableStream<Uint8Array>} stream - Uncompressed tar byte stream
@@ -129,10 +178,13 @@ async function streamToBytes(stream) {
  *
  * @example
  * ```js
- * // Typical npm tarball structure:
+ * // Standard npm layout:
  * // package/package.json -> package.json
  * // package/lib/index.js -> lib/index.js
  * // package/README.md    -> README.md
+ *
+ * // Non-standard top-level directory:
+ * // angular/index.d.ts   -> index.d.ts
  * ```
  */
 export async function extractTarball(stream) {
@@ -143,8 +195,8 @@ export async function extractTarball(stream) {
     );
   }
 
-  /** @type {FileMap} */
-  const files = new Map();
+  /** @type {Array<{path: string, content: Uint8Array}>} */
+  const entries = [];
 
   try {
     // Create tar decoder transform stream
@@ -153,7 +205,8 @@ export async function extractTarball(stream) {
     // Pipe through the decoder
     const entryStream = stream.pipeThrough(decoder);
 
-    // Process each entry
+    // Collect raw paths first so the common top-level directory can be
+    // identified across the complete archive.
     // @ts-expect-error - ReadableStream is async iterable in modern runtimes
     for await (const entry of entryStream) {
       const { header, body } = /** @type {TarEntry} */ (entry);
@@ -175,20 +228,9 @@ export async function extractTarball(stream) {
         continue;
       }
 
-      // Strip package/ prefix
-      const path = header.name.replace(PACKAGE_PREFIX, '');
-
-      // Skip if stripping resulted in empty path
-      if (!path) {
-        await body.cancel();
-        continue;
-      }
-
       // Read file content
       const content = await streamToBytes(body);
-
-      // Store in map
-      files.set(path, content);
+      entries.push({ path: header.name, content });
     }
   } catch (error) {
     // If it's already a DiffError, re-throw
@@ -198,6 +240,14 @@ export async function extractTarball(stream) {
 
     // Wrap tar parsing errors
     throw DiffError.wrap('TAR', error, 'Failed to parse tarball');
+  }
+
+  /** @type {FileMap} */
+  const files = new Map();
+  const topDir = commonTopLevelDir(entries.map(entry => entry.path));
+  for (const { path, content } of entries) {
+    const normalized = stripTopLevelDir(path, topDir);
+    if (normalized) files.set(normalized, content);
   }
 
   return files;
@@ -211,7 +261,7 @@ export async function extractTarball(stream) {
  *
  * @param {ReadableStream<Uint8Array>} stream - Uncompressed tar byte stream
  * @param {Object} [options] - Extraction options
- * @param {boolean} [options.stripPackagePrefix=true] - Strip `package/` prefix
+ * @param {boolean} [options.stripPackagePrefix=true] - Strip the common top-level directory
  * @param {(path: string, header: TarHeader) => boolean} [options.filter] - Filter function
  * @returns {Promise<FileMap>} Map of file paths to Uint8Array contents
  * @throws {DiffError} If a symlink is encountered or tar is malformed
@@ -237,8 +287,8 @@ export async function extractTarballWithOptions(stream, options = {}) {
     );
   }
 
-  /** @type {FileMap} */
-  const files = new Map();
+  /** @type {Array<{path: string, header: TarHeader, content: Uint8Array}>} */
+  const entries = [];
 
   try {
     const decoder = createTarDecoder();
@@ -263,33 +313,29 @@ export async function extractTarballWithOptions(stream, options = {}) {
         continue;
       }
 
-      // Compute path
-      let path = header.name;
-      if (stripPackagePrefix) {
-        path = path.replace(PACKAGE_PREFIX, '');
-      }
-
-      // Skip empty paths
-      if (!path) {
-        await body.cancel();
-        continue;
-      }
-
-      // Apply filter
-      if (filter && !filter(path, header)) {
-        await body.cancel();
-        continue;
-      }
-
-      // Read and store
       const content = await streamToBytes(body);
-      files.set(path, content);
+      entries.push({ path: header.name, header, content });
     }
   } catch (error) {
     if (error instanceof DiffError) {
       throw error;
     }
     throw DiffError.wrap('TAR', error, 'Failed to parse tarball');
+  }
+
+  /** @type {FileMap} */
+  const files = new Map();
+  const topDir = stripPackagePrefix
+    ? commonTopLevelDir(entries.map(entry => entry.path))
+    : null;
+
+  for (const { path, header, content } of entries) {
+    const normalized = stripPackagePrefix
+      ? stripTopLevelDir(path, topDir)
+      : path;
+    if (!normalized) continue;
+    if (filter && !filter(normalized, header)) continue;
+    files.set(normalized, content);
   }
 
   return files;

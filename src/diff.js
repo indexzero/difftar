@@ -268,14 +268,16 @@ tokenDiff.tokenize = function(value) {
 /**
  * Diff two strings using source-code-aware tokenization.
  * Returns the same shape as jsdiff's diffChars/diffWords: an array of
- * {value, added?, removed?} segments.
+ * {value, added?, removed?} segments, or undefined when a supplied edit or
+ * time budget is exhausted before Myers converges.
  *
  * @param {string} oldStr
  * @param {string} newStr
- * @returns {Array<{value: string, added?: boolean, removed?: boolean}>}
+ * @param {{maxEditLength?: number, timeout?: number}} [options]
+ * @returns {Array<{value: string, added?: boolean, removed?: boolean}> | undefined}
  */
-export function diffTokens(oldStr, newStr) {
-  return tokenDiff.diff(oldStr, newStr);
+export function diffTokens(oldStr, newStr, options = {}) {
+  return tokenDiff.diff(oldStr, newStr, options);
 }
 
 /**
@@ -295,7 +297,9 @@ export function diffTokens(oldStr, newStr) {
  * @param {string} newContent - New content
  * @param {Object} [options] - Options
  * @param {number} [options.tokenDiffContext=0] - Characters of context to include around each change
- * @returns {TokenChange[]} Array of change pairs; empty if contents are identical
+ * @param {number} [options.maxEditLength] - Maximum Myers edit distance
+ * @param {number} [options.timeoutMs] - Wall-clock timeout backstop in milliseconds
+ * @returns {TokenChange[] | null} Change pairs, or null when the supplied budget is exhausted
  *
  * @example
  * ```js
@@ -311,7 +315,13 @@ export function computeTokenChanges(oldContent, newContent, options = {}) {
     return [];
   }
 
-  const rawChanges = diffTokens(oldNormalized, newNormalized);
+  const rawChanges = diffTokens(oldNormalized, newNormalized, {
+    maxEditLength: options.maxEditLength,
+    timeout: options.timeoutMs
+  });
+  if (rawChanges === undefined) {
+    return null;
+  }
   const tokenDiffContext = options.tokenDiffContext ?? 0;
 
   /** @type {TokenChange[]} */

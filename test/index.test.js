@@ -27,11 +27,11 @@ import {
 } from '../src/index.js';
 
 /**
- * Create a gzipped tar archive with the given entries.
+ * Create a tar archive with the given entries.
  * @param {Array<{name: string, content: string | Uint8Array}>} entries
  * @returns {Promise<Uint8Array>}
  */
-async function createTarGz(entries) {
+async function createTar(entries) {
   const tarEntries = entries.map(entry => {
     const body = typeof entry.content === 'string'
       ? new TextEncoder().encode(entry.content)
@@ -49,8 +49,31 @@ async function createTarGz(entries) {
     };
   });
 
-  const tarData = await packTar(tarEntries);
-  return new Uint8Array(gzipSync(tarData));
+  return new Uint8Array(await packTar(tarEntries));
+}
+
+/**
+ * Create a gzipped tar archive with the given entries.
+ * @param {Array<{name: string, content: string | Uint8Array}>} entries
+ * @returns {Promise<Uint8Array>}
+ */
+async function createTarGz(entries) {
+  return new Uint8Array(gzipSync(await createTar(entries)));
+}
+
+/**
+ * Create a gzip asset and set its OS header byte.
+ * @param {string | Uint8Array} content
+ * @param {number} osByte
+ * @returns {Uint8Array}
+ */
+function createGzipAsset(content, osByte = 3) {
+  const body = typeof content === 'string'
+    ? new TextEncoder().encode(content)
+    : content;
+  const compressed = new Uint8Array(gzipSync(body));
+  compressed[9] = osByte;
+  return compressed;
 }
 
 describe('index module', () => {
@@ -517,6 +540,103 @@ describe('Integration: diff with inline transport', () => {
     assert.ok(unchanged);
     assert.strictEqual(unchanged.path, 'unchanged.js');
     assert.deepStrictEqual(unchanged.changes, []);
+  });
+
+  it('should keep gzip assets opaque unless normalization is enabled', async () => {
+    const leftTarGz = await createTarGz([
+      { name: 'package/data.json.gz', content: createGzipAsset('{"value":1}') }
+    ]);
+    const rightTarGz = await createTarGz([
+      { name: 'package/data.json.gz', content: createGzipAsset('{"value":2}') }
+    ]);
+
+    const result = await diffWithStats(
+      { transport: 'inline', data: leftTarGz },
+      { transport: 'inline', data: rightTarGz },
+      { structured: true }
+    );
+
+    assert.strictEqual(result.files[0].path, 'data.json.gz');
+    assert.strictEqual(result.files[0].isBinary, true);
+  });
+
+  it('should compare normalized gzip assets by represented content', async () => {
+    const leftTarGz = await createTarGz([
+      { name: 'package/data.json.gz', content: createGzipAsset('{"value":1}') }
+    ]);
+    const rightTarGz = await createTarGz([
+      { name: 'package/data.json.gz', content: createGzipAsset('{"value":2}') }
+    ]);
+
+    const result = await diffWithStats(
+      { transport: 'inline', data: leftTarGz },
+      { transport: 'inline', data: rightTarGz },
+      { structured: true, normalizeGzip: true }
+    );
+
+    assert.strictEqual(result.files[0].path, 'data.json');
+    assert.strictEqual(result.files[0].isBinary, false);
+    assert.ok(result.files[0].changes.length > 0);
+    assert.ok(result.output.includes('-{"value":1}'));
+    assert.ok(result.output.includes('+{"value":2}'));
+  });
+
+  it('should ignore gzip header differences after normalization', async () => {
+    const leftTarGz = await createTarGz([
+      { name: 'package/data.json.gz', content: createGzipAsset('{"value":1}', 3) }
+    ]);
+    const rightTarGz = await createTarGz([
+      { name: 'package/data.json.gz', content: createGzipAsset('{"value":1}', 255) }
+    ]);
+
+    const result = await diffWithStats(
+      { transport: 'inline', data: leftTarGz },
+      { transport: 'inline', data: rightTarGz },
+      { structured: true, normalizeGzip: true }
+    );
+
+    assert.strictEqual(result.output, '');
+    assert.strictEqual(result.filesChanged, 0);
+    assert.strictEqual(result.files[0].path, 'data.json');
+    assert.strictEqual(result.files[0].status, 'unchanged');
+  });
+
+  it('should preserve gzip paths when the decompressed path already exists', async () => {
+    const tarGz = await createTarGz([
+      { name: 'package/data.json', content: '{"source":"plain"}' },
+      { name: 'package/data.json.gz', content: createGzipAsset('{"source":"gzip"}') }
+    ]);
+
+    const result = await diffWithStats(
+      { transport: 'inline', data: tarGz },
+      { transport: 'inline', data: tarGz },
+      { structured: true, normalizeGzip: true }
+    );
+    const gzipEntry = result.files.find(file => file.path === 'data.json.gz');
+
+    assert.ok(result.files.some(file => file.path === 'data.json'));
+    assert.ok(gzipEntry);
+    assert.strictEqual(gzipEntry.oldByteLength, 17);
+  });
+
+  it('should not normalize tar gzip paths or gzip assets containing tar data', async () => {
+    const innerTar = await createTar([
+      { name: 'nested/index.js', content: 'export {};' }
+    ]);
+    const tarGz = await createTarGz([
+      { name: 'package/archive.tar.gz', content: createGzipAsset('not a nested tar') },
+      { name: 'package/archive.gz', content: createGzipAsset(innerTar) }
+    ]);
+
+    const result = await diffWithStats(
+      { transport: 'inline', data: tarGz },
+      { transport: 'inline', data: tarGz },
+      { structured: true, normalizeGzip: true }
+    );
+
+    assert.ok(result.files.some(file => file.path === 'archive.tar.gz'));
+    assert.ok(result.files.some(file => file.path === 'archive.gz'));
+    assert.ok(!result.files.some(file => file.path === 'archive'));
   });
 
   it('should return empty output for identical packages', async () => {

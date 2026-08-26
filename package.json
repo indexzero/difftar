@@ -52,6 +52,7 @@
     "url": "git+https://github.com/indexzero/difftar.git"
   },
   "dependencies": {
+    "@noble/hashes": "^2.3.0",
     "aws4fetch": "^1.0.20",
     "binary-extensions": "^3.0.0",
     "diff": "^7.0.0",
